@@ -1047,12 +1047,36 @@ static BOOL ColumnsMatch(const u16 *ds, int stride, int a, int b)
  * fromStart, else u1): returns a column inside it, or -1 if there is none. */
 #define MIN_RUN 8
 
+/* eq[i] = column lo + i equals the next one on every row. Read row by row: comparing column by column jumps a whole
+ * row of memory per access and was the cost of the periodic column search. */
+static void ColumnEq(const u16 *ds, int stride, int lo, int hi, u8 *eq)
+{
+    int n = hi - lo;
+    if (n <= 0) {
+        return;
+    }
+    memset(eq, 1, (size_t)n);
+    int alive = n;
+    for (int v = 0; v < H && alive > 0; v++) {
+        const u16 *row = ds + v * stride + lo;
+        alive = 0;
+        for (int i = 0; i < n; i++) {
+            eq[i] &= (u8)(row[i] == row[i + 1]);
+            alive += eq[i];
+        }
+    }
+}
+
 static int OuterRun(const u16 *ds, int stride, int rowLen, BOOL byRows, int u0, int u1, BOOL fromStart)
 {
+    u8 eq[W + 1];
+    if (!byRows) {
+        ColumnEq(ds, stride, u0, u1, eq);
+    }
     int run = 0;
     for (int k = 0; k < u1 - u0; k++) {
         int u = fromStart ? u0 + k : u1 - 1 - k;
-        BOOL same = byRows ? memcmp(ds + u * stride, ds + (u + 1) * stride, (size_t)rowLen * 2) == 0 : ColumnsMatch(ds, stride, u, u + 1);
+        BOOL same = byRows ? memcmp(ds + u * stride, ds + (u + 1) * stride, (size_t)rowLen * 2) == 0 : eq[u - u0] != 0;
         run = same ? run + 1 : 0;
         if (run >= MIN_RUN) {
             return u;
@@ -1065,9 +1089,12 @@ static int OuterRun(const u16 *ds, int stride, int rowLen, BOOL byRows, int u0, 
  * the end) still holds. */
 static BOOL RunHolds(const u16 *ds, int stride, int u, BOOL fromStart)
 {
+    u8 eq[MIN_RUN + 1];
+    int lo = fromStart ? u - (MIN_RUN - 1) : u;
+    ColumnEq(ds, stride, lo, lo + MIN_RUN, eq);
     for (int k = 0; k < MIN_RUN; k++) {
         int a = fromStart ? u - k : u + k;
-        if (!ColumnsMatch(ds, stride, a, a + 1)) {
+        if (!eq[a - lo]) {
             return FALSE;
         }
     }
