@@ -1220,8 +1220,21 @@ static BOOL ExtendLayer(int engine, const Eng *e, int bg, int type, BOOL isMain,
         x.mode[2] = EdgeIsBackground(CountOpaque(ds, W, 1, clear), both, W) ? EXT_STRETCH : EXT_NONE;
         x.mode[3] = EdgeIsBackground(CountOpaque(ds + (H - 1) * stride, W, 1, clear), both, W) ? EXT_STRETCH : EXT_NONE;
         int v = OuterRun(img + oy * stride, stride, outW, TRUE, 0, H / 2, TRUE);
+        /* A layer with only one edge filled (a text window ending at the bottom edge) is not a background that goes
+         * on past it: when its run is inside the picture, leave that margin empty instead of stretching into it.
+         * Full-screen layers (both edges filled) keep the old behavior. */
+        BOOL topEdgeEmpty = CountOpaque(ds, W, 1, clear) * 4 < W;
+        BOOL bottomEdgeEmpty = CountOpaque(ds + (H - 1) * stride, W, 1, clear) * 4 < W;
+        if (v > MIN_RUN + 1 && bottomEdgeEmpty) {
+            x.mode[2] = EXT_NONE;
+            v = -1;
+        }
         x.t1 = v < 0 ? 0 : v;
         v = OuterRun(img + oy * stride, stride, outW, TRUE, H / 2, H - 1, FALSE);
+        if (v >= 0 && v < H - 1 - MIN_RUN - 2 && topEdgeEmpty) {
+            x.mode[3] = EXT_NONE;
+            v = -1;
+        }
         x.t2 = v < 0 ? H : v + 1;
     }
     if (x.mode[3] == EXT_WRAP) {
