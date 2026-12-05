@@ -18,6 +18,7 @@
 #include <string.h>
 
 #include "ntr_shim.h"
+#include "ntr_gecnt.h"
 
 u8 gNtrSnd7Regs[NTR_SND7_REGS_SIZE] ATTRIBUTE_ALIGN(32);
 
@@ -214,6 +215,7 @@ static inline __attribute__((always_inline)) BOOL Advance(Channel *c, int ch, in
         c->delay--;
         return TRUE;
     }
+    GECNT(GC_SPU_ADV8 + format, 1);
     switch (format) {
     case FMT_PCM8:
         if (c->pos >= c->end && !Wrap(c, ch)) {
@@ -319,6 +321,7 @@ static inline __attribute__((always_inline)) void Run(Channel *c, int ch, int fo
 static void RenderChannel(int ch, int n, s32 *mix)
 {
     Channel *c = &sCh[ch];
+    GECNT(GC_SPU_CHSAMP, n);
     switch (c->format) {
     case FMT_PCM8:
         Run(c, ch, FMT_PCM8, n, mix);
@@ -353,6 +356,7 @@ static void CaptureWrite(Capture *k, BOOL pcm8, u32 slot, s32 v)
 
 static void RunCapture(int cap, int n, const s32 *src, int stride)
 {
+    GECNT(GC_SPU_CAP, n);
     Capture *k = &sCap[cap];
     u8 cnt = CAP_CNT(cap);
     BOOL pcm8 = (cnt & 8) != 0;
@@ -385,6 +389,8 @@ static void RunCapture(int cap, int n, const s32 *src, int stride)
 
 static void MixBatch(s16 *out, int n)
 {
+    GECNT(GC_SPU_SAMPLES, n);
+    GECNT(GC_SPU_BATCH, 1);
     /* Interleaved left, right: the mix, and channels 0-3 on their own (they
      * also feed capture and the output selection). */
     static s32 mix[2 * BATCH], low[4][2 * BATCH];

@@ -116,14 +116,46 @@ static DVLB_s *sShader;
 static C3D_RenderTarget *sTarget;
 static bool sDrawn; /* the target holds a frame */
 static u32 *sReadback;
-static GpuVertex *sVerts;
+static GpuVertex *sVerts; /* los de la ranura que se dibuja (DrawSlot) */
 static int sNumVerts;
-static Batch sBatches[MAX_BATCHES];
+static Batch *sBatches;
 static int sNumBatches;
-static bool sPending;
 static u32 sClearColor, sClearDepth;
 static bool sWBuffer;
 static int sAlphaRef;
+
+/* Un cuadro 3D en preparacion: Submit (hilo del juego) decide estado, texturas y lotes de cada poligono
+ * (fase 1) y un hilo en el nucleo 1 de la Old 3DS rellena los vertices (fase 2, FillSlot). Se dibuja un
+ * cuadro despues (Gpu3D_Render), asi el trabajo de la fase 2 se solapa con la logica del juego. Hay tres
+ * ranuras (y dos listas de poligonos, ntr_g3.c): una ranura dibujada en el cuadro k la lee la GPU durante el
+ * k + 1 (C3D_FrameBegin espera al final de ese cuadro), asi que no se rellena hasta el k + 2 (freeAt). */
+typedef struct Slot {
+    GpuVertex *verts;
+    Batch *batches;
+    u16 *jobPoly; /* poligonos de la lista que se dibujan, en orden */
+    int *jobBase; /* donde empiezan sus vertices en verts */
+    int numVerts, numBatches, numJob;
+    u32 clearColor, clearDepth;
+    int alphaRef;
+    int outW, outH;
+    bool wBuffer, toonOn;
+    bool used; /* enviada y todavia sin dibujar */
+    bool jobPending; /* el hilo todavia puede estar rellenando verts */
+    bool flushed; /* el hilo ya vacio la cache de verts */
+    u32 frame, seq;
+    u32 freeAt; /* primer sRenderCalls en que la GPU ya no lee verts */
+    u16 toon[32];
+    const NtrG3PolyList *list;
+    LightEvent doneEv;
+} Slot;
+
+static Slot sSlots[3];
+static int sNumSlots;
+static bool sAsync;
+static u32 sRenderCalls, sSeq;
+static LightSemaphore sJobSem;
+static Slot *sJobQueue[4];
+static int sJobHead, sJobTail;
 static TexEntry sTexCache[TEX_CACHE_SIZE];
 static u32 sFrame;
 
@@ -480,7 +512,30 @@ static bool SameState(const Batch *a, const Batch *b)
         && (!a->translucent || a->polyID == b->polyID);
 }
 
-static void AddPolygon(const NtrG3PolyList *list, const NtrG3Polygon *p, bool wBuffer)
+/* x acotado a 0..hi (hi > 0), sin comparar floats: en la CPU de la Old 3DS cada comparacion espera al
+ * coprocesador de coma flotante. Un float negativo (o -0) tiene el bit de signo; entre positivos el orden de
+ * los bits es el orden de los valores. */
+#ifdef GPU3D_FLOAT_CLAMP /* como antes: comparando floats (make EXTRA_CFLAGS=-DGPU3D_FLOAT_CLAMP) */
+static inline float ClampZeroHi(float x, float hi)
+{
+    return x < 0 ? 0 : (x > hi ? hi : x);
+}
+#else
+static inline float ClampZeroHi(float x, float hi)
+{
+    union { float f; s32 i; } a, b;
+    a.f = x;
+    b.f = hi;
+    if (a.i < 0) {
+        return 0.0f;
+    }
+    return a.i > b.i ? hi : x;
+}
+#endif
+
+/* Fase 1 (hilo del juego): estado de GPU, textura y lote de un poligono; reserva su sitio en verts.
+ * Los vertices los rellena FillPolygon (fase 2). */
+static void PlanPolygon(Slot *s, const NtrG3Polygon *p, int index)
 {
     u32 attr = p->polyAttr;
     int mode = (attr >> 4) & 3;
@@ -489,7 +544,7 @@ static void AddPolygon(const NtrG3PolyList *list, const NtrG3Polygon *p, bool wB
         return;
     }
     int triVerts = (p->numVerts - 2) * 3;
-    if (sNumVerts + triVerts > MAX_VERTS || sNumBatches >= MAX_BATCHES) {
+    if (s->numVerts + triVerts > MAX_VERTS || s->numBatches >= MAX_BATCHES) {
         return;
     }
 
@@ -511,10 +566,35 @@ static void AddPolygon(const NtrG3PolyList *list, const NtrG3Polygon *p, bool wB
 #endif
     b.polyID = (u8)((attr >> 24) & 63);
 
+    b.first = s->numVerts;
+    b.count = triVerts;
+    s->jobPoly[s->numJob] = (u16)index;
+    s->jobBase[s->numJob] = s->numVerts;
+    s->numJob++;
+    s->numVerts += triVerts;
+
+    if (s->numBatches > 0) {
+        Batch *last = &s->batches[s->numBatches - 1];
+        if (SameState(last, &b) && last->first + last->count == b.first) {
+            last->count += b.count;
+            return;
+        }
+    }
+    s->batches[s->numBatches++] = b;
+}
+
+/* Fase 2 (puede ir en otro hilo): los vertices de un poligono, ya como triangulos, en out. Solo lee la
+ * lista y la ranura (con lo que Submit copio de los registros), no los registros ni citro3d. */
+static void FillPolygon(const Slot *s, const NtrG3PolyList *list, const NtrG3Polygon *p, GpuVertex *out)
+{
+    u32 attr = p->polyAttr;
+    int mode = (attr >> 4) & 3;
+    int alpha = (attr >> 16) & 31;
+    bool wBuffer = s->wBuffer;
     int sizeS = 8 << ((p->texImage >> 20) & 7), sizeT = 8 << ((p->texImage >> 23) & 7);
     float invS = 1.0f / (16.0f * sizeS), invT = 1.0f / (16.0f * sizeT);
-    const u16 *toon = (const u16 *)&gNtrIoRegs[0x380];
-    bool toonMode = mode == GX_POLYGONMODE_TOON && !(disp3d & 2);
+    const u16 *toon = s->toon;
+    bool toonMode = mode == GX_POLYGONMODE_TOON && s->toonOn;
 
     /* Where a vertex lands (NtrG3_OutputPos: x / (w * wide), through the
      * viewport, into the target's top rows), times w: linear in clip space,
@@ -523,9 +603,9 @@ static void AddPolygon(const NtrG3PolyList *list, const NtrG3Polygon *p, bool wB
     int vx2 = (p->viewport >> 16) & 0xff, vy2 = (p->viewport >> 24) & 0xff;
     float vw = (float)(vx2 - vx1 + 1), vh = (float)(vy2 - vy1 + 1);
     float ax = vw * 0.5f / p->wideX * (2.0f / TARGET_W);
-    float bx = (vw * 0.5f + vx1 + (sOutW - 256) * 0.5f) * (2.0f / TARGET_W) - 1.0f;
+    float bx = (vw * 0.5f + vx1 + (s->outW - 256) * 0.5f) * (2.0f / TARGET_W) - 1.0f;
     float ay = vh * 0.5f / p->wideY * (2.0f / TARGET_H);
-    float by = (vh * 0.5f + vy1 + (sOutH - 192) * 0.5f + (TARGET_H - sOutH)) * (2.0f / TARGET_H) - 1.0f;
+    float by = (vh * 0.5f + vy1 + (s->outH - 192) * 0.5f + (TARGET_H - s->outH)) * (2.0f / TARGET_H) - 1.0f;
 
     GpuVertex fan[NTR_G3_MAX_POLY_VERTS];
     for (int i = 0; i < p->numVerts; i++) {
@@ -545,11 +625,11 @@ static void AddPolygon(const NtrG3PolyList *list, const NtrG3Polygon *p, bool wB
             /* The GPU's W-buffer mode stores -z, interpolated perspective-
              * correctly like the DS's W values, so z carries 1 - depth. */
             d = w * (4096.0f / 16777215.0f);
-            d = d < 0 ? 0 : (d > 1 ? 1 : d);
+            d = ClampZeroHi(d, 1.0f);
         }
         if (!wBuffer) {
             float dw = (v->c[2] * 16384.0f + 16383.0f * w) * (512.0f / 16777215.0f);
-            dw = dw < 0 ? 0 : (dw > w ? w : dw);
+            dw = ClampZeroHi(dw, w);
             o->pos[2] = dw - w;
         } else if (GPU3D_WMODE == 1) {
             o->pos[2] = -(1.0f - d);
@@ -573,22 +653,108 @@ static void AddPolygon(const NtrG3PolyList *list, const NtrG3Polygon *p, bool wB
         o->tc[1] = 1.0f - v->t * invT; /* PICA textures run bottom-up */
     }
 
-    b.first = sNumVerts;
     for (int i = 1; i + 1 < p->numVerts; i++) {
-        sVerts[sNumVerts++] = fan[0];
-        sVerts[sNumVerts++] = fan[i];
-        sVerts[sNumVerts++] = fan[i + 1];
+        *out++ = fan[0];
+        *out++ = fan[i];
+        *out++ = fan[i + 1];
     }
-    b.count = triVerts;
+}
 
-    if (sNumBatches > 0) {
-        Batch *last = &sBatches[sNumBatches - 1];
-        if (SameState(last, &b) && last->first + last->count == b.first) {
-            last->count += b.count;
-            return;
+static void FillSlot(Slot *s, bool inWorker)
+{
+    const NtrG3PolyList *list = s->list;
+    for (int j = 0; j < s->numJob; j++) {
+        FillPolygon(s, list, &list->polys[s->jobPoly[j]], s->verts + s->jobBase[j]);
+    }
+    if (inWorker && s->numVerts > 0) {
+        /* Desde el nucleo que escribio, para que la GPU lea lo que hay en memoria. */
+        svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)s->verts, (u32)s->numVerts * sizeof(GpuVertex));
+        s->flushed = true;
+    }
+}
+
+static void WorkerMain(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        LightSemaphore_Acquire(&sJobSem, 1);
+        Slot *s = sJobQueue[sJobTail];
+        sJobTail = (sJobTail + 1) & 3;
+        FillSlot(s, true);
+        LightEvent_Signal(&s->doneEv);
+    }
+}
+
+static void WaitJob(Slot *s)
+{
+    if (s->jobPending) {
+        LightEvent_Wait(&s->doneEv);
+        s->jobPending = false;
+    }
+}
+
+/* La lista va a volver a llenarla la geometria: nadie debe estar leyendola. */
+static void ListFree(const NtrG3PolyList *list)
+{
+    for (int i = 0; i < sNumSlots; i++) {
+        if (sSlots[i].list == list) {
+            WaitJob(&sSlots[i]);
         }
     }
-    sBatches[sNumBatches++] = b;
+}
+
+static Slot *AcquireSlot(void)
+{
+    Slot *s = NULL;
+    /* Una ranura sin cuadro pendiente y que la GPU ya no lee. */
+    for (int i = 0; i < sNumSlots; i++) {
+        Slot *c = &sSlots[i];
+        if (!c->used && (!sAsync || sRenderCalls >= c->freeAt)) {
+            s = c;
+            break;
+        }
+    }
+    if (s == NULL) {
+        /* Ninguna libre sin riesgo: la que antes quedara libre. */
+        for (int i = 0; i < sNumSlots; i++) {
+            Slot *c = &sSlots[i];
+            if (!c->used && (s == NULL || c->freeAt < s->freeAt)) {
+                s = c;
+            }
+        }
+    }
+    if (s == NULL) {
+        /* Todas sin dibujar: se pierde la mas vieja, como cuando llegaban dos cuadros seguidos. */
+        for (int i = 0; i < sNumSlots; i++) {
+            if (s == NULL || sSlots[i].seq < s->seq) {
+                s = &sSlots[i];
+            }
+        }
+    }
+    WaitJob(s);
+    s->used = false;
+    return s;
+}
+
+static void KickSlot(Slot *s, const NtrG3PolyList *list)
+{
+    /* Lo que la fase 2 lee de los registros, copiado ahora. */
+    memcpy(s->toon, &gNtrIoRegs[0x380], sizeof(s->toon));
+    s->toonOn = !(NTR_IO16(0x060) & 2);
+    s->list = list;
+    s->flushed = false;
+    s->frame = sRenderCalls;
+    s->seq = ++sSeq;
+    s->used = true;
+    if (sAsync) {
+        LightEvent_Clear(&s->doneEv);
+        s->jobPending = true;
+        sJobQueue[sJobHead] = s;
+        sJobHead = (sJobHead + 1) & 3;
+        LightSemaphore_Release(&sJobSem, 1);
+    } else {
+        FillSlot(s, false);
+    }
 }
 
 /* Called at SWAP_BUFFERS (on the game's thread) instead of the software
@@ -614,6 +780,16 @@ static void DumpImage(const char *path)
 }
 #endif
 
+/* Perfil del paso raster (make EXTRA_CFLAGS=-DNTR_GE_PROFILE); ver ntr_g3.c. */
+#include "ntr_gecnt.h"
+#ifdef NTR_GE_PROFILE
+#define PT_BEGIN(v) u64 v = NtrHost_Ticks()
+#define PT_END(k, v) GECNT(k, NtrHost_Ticks() - (v))
+#else
+#define PT_BEGIN(v) ((void)0)
+#define PT_END(k, v) ((void)0)
+#endif
+
 static void Submit(const NtrG3PolyList *list, u32 swapParam)
 {
 #ifdef GPU3D_DEBUG_DUMP_FRAME
@@ -631,11 +807,16 @@ static void Submit(const NtrG3PolyList *list, u32 swapParam)
 #endif
     bool manualSort = swapParam & 1;
     bool wBuffer = (swapParam >> 1) & 1;
-    sWBuffer = wBuffer;
+    Slot *slot = AcquireSlot();
+    slot->wBuffer = wBuffer;
     NtrG3_OutputSize(&sOutW, &sOutH);
+    slot->outW = sOutW;
+    slot->outH = sOutH;
     sFrame++;
-    sNumVerts = 0;
-    sNumBatches = 0;
+    slot->numVerts = 0;
+    slot->numBatches = 0;
+    slot->numJob = 0;
+    PT_BEGIN(tSort);
 
     static int opaque[NTR_G3_MAX_POLYS], trans[NTR_G3_MAX_POLYS];
     int numOpaque = 0, numTrans = 0;
@@ -657,26 +838,31 @@ static void Submit(const NtrG3PolyList *list, u32 swapParam)
             trans[i] = keys[i].index;
         }
     }
+    PT_END(GC_T_RSORT, tSort);
+    PT_BEGIN(tAdd);
     for (int i = 0; i < numOpaque; i++) {
-        AddPolygon(list, &list->polys[opaque[i]], wBuffer);
+        PlanPolygon(slot, &list->polys[opaque[i]], opaque[i]);
     }
     for (int i = 0; i < numTrans; i++) {
-        AddPolygon(list, &list->polys[trans[i]], wBuffer);
+        PlanPolygon(slot, &list->polys[trans[i]], trans[i]);
     }
+    PT_END(GC_T_RADD, tAdd);
 
     u32 clear = NTR_IO32(0x350);
     u32 cr = clear & 31, cg = (clear >> 5) & 31, cb = (clear >> 10) & 31, ca = (clear >> 16) & 31;
-    sClearColor = ((cr << 3 | cr >> 2) << 24) | ((cg << 3 | cg >> 2) << 16) | ((cb << 3 | cb >> 2) << 8) | (ca * 255 / 31);
+    slot->clearColor = ((cr << 3 | cr >> 2) << 24) | ((cg << 3 | cg >> 2) << 16) | ((cb << 3 | cb >> 2) << 8) | (ca * 255 / 31);
     /* Depth in the low 24 bits, stencil above: cleared pixels with alpha 0
      * are marked for the translucent polygon rule. */
-    sClearDepth = 0xffffff - ((NTR_IO16(0x354) & 0x7fff) * 0x200 + 0x1ff);
+    slot->clearDepth = 0xffffff - ((NTR_IO16(0x354) & 0x7fff) * 0x200 + 0x1ff);
     if (ca == 0) {
-        sClearDepth |= (u32)STENCIL_CLEARED << 24;
+        slot->clearDepth |= (u32)STENCIL_CLEARED << 24;
     }
-    sAlphaRef = (NTR_IO16(0x060) & 4) ? (NTR_IO16(0x340) & 31) * 255 / 31 : 0;
+    slot->alphaRef = (NTR_IO16(0x060) & 4) ? (NTR_IO16(0x340) & 31) * 255 / 31 : 0;
 
+    PT_BEGIN(tEv);
     EvictTextures();
-    sPending = true;
+    PT_END(GC_T_REVICT, tEv);
+    KickSlot(slot, list);
 }
 
 /* Drawing ------------------------------------------------------------------- */
@@ -812,12 +998,16 @@ void Gpu3D_SetSupersample(bool on)
     sWantScale = on ? 2 : 1;
 }
 
-bool Gpu3D_Render(void)
+static bool DrawSlot(Slot *s)
 {
-    if (!sPending) {
-        return false;
-    }
-    sPending = false;
+    sVerts = s->verts;
+    sNumVerts = s->numVerts;
+    sBatches = s->batches;
+    sNumBatches = s->numBatches;
+    sClearColor = s->clearColor;
+    sClearDepth = s->clearDepth;
+    sAlphaRef = s->alphaRef;
+    sWBuffer = s->wBuffer;
     if (sScale != sWantScale && !CreateTarget(sWantScale)) {
         /* Not enough VRAM for the large target: stay at 1x. */
         sWantScale = 1;
@@ -839,7 +1029,9 @@ bool Gpu3D_Render(void)
     C3D_BufInfo *buf = C3D_GetBufInfo();
     BufInfo_Init(buf);
     BufInfo_Add(buf, sVerts, sizeof(GpuVertex), 3, 0x210);
-    Gpu_FlushDataCache(sVerts, (u32)sNumVerts * sizeof(GpuVertex));
+    if (!s->flushed) {
+        Gpu_FlushDataCache(sVerts, (u32)sNumVerts * sizeof(GpuVertex));
+    }
 
     C3D_CullFace(GPU_CULL_NONE);
     C3D_DepthMap(!sWBuffer || GPU3D_WMODE != 1, -1.0f, 0.0f);
@@ -871,9 +1063,86 @@ bool Gpu3D_Render(void)
     return true;
 }
 
+/* Dibuja el cuadro enviado en un cuadro anterior (con el hilo, no el de este mismo: asi el hilo ha tenido
+ * un cuadro entero). Sin el hilo se dibuja al momento, como antes. Una vez por cuadro del puerto. */
+bool Gpu3D_Render(void)
+{
+    Slot *best = NULL;
+    for (int i = 0; i < sNumSlots; i++) {
+        Slot *s = &sSlots[i];
+        if (!s->used || (sAsync && s->frame >= sRenderCalls)) {
+            continue;
+        }
+        if (best == NULL || s->seq > best->seq) {
+            best = s;
+        }
+    }
+    bool drew = false;
+    if (best != NULL) {
+        for (int i = 0; i < sNumSlots; i++) {
+            Slot *s = &sSlots[i];
+            if (s != best && s->used && s->seq < best->seq) {
+                WaitJob(s); /* un cuadro que nadie llego a ver */
+                s->used = false;
+            }
+        }
+        WaitJob(best);
+        drew = DrawSlot(best);
+        best->used = false;
+        best->freeAt = sRenderCalls + 2;
+    }
+    sRenderCalls++;
+    return drew;
+}
+
 C3D_Tex *Gpu3D_Texture(void)
 {
     return sDrawn ? &sTargetTex : NULL;
+}
+
+static void FreeSlot(Slot *s)
+{
+    if (s->verts != NULL) {
+        linearFree(s->verts);
+    }
+    free(s->batches);
+    free(s->jobPoly);
+    free(s->jobBase);
+    memset(s, 0, sizeof(*s));
+}
+
+/* Tres ranuras (basta con dos si no cabe la tercera); el hilo de relleno solo en la Old 3DS (en la New basta con el nucleo del juego y un cuadro
+ * menos de latencia). -DGPU3D_NO_ASYNC lo desactiva. */
+static void InitSlots(void)
+{
+    sNumSlots = 0;
+    for (int i = 0; i < 3; i++) {
+        Slot *s = &sSlots[i];
+        memset(s, 0, sizeof(*s));
+        s->verts = linearAlloc(MAX_VERTS * sizeof(GpuVertex));
+        s->batches = malloc(MAX_BATCHES * sizeof(Batch));
+        s->jobPoly = malloc(NTR_G3_MAX_POLYS * sizeof(u16));
+        s->jobBase = malloc(NTR_G3_MAX_POLYS * sizeof(int));
+        if (s->verts == NULL || s->batches == NULL || s->jobPoly == NULL || s->jobBase == NULL) {
+            FreeSlot(s);
+            break;
+        }
+        LightEvent_Init(&s->doneEv, RESET_STICKY);
+        sNumSlots++;
+    }
+    sAsync = false;
+#ifndef GPU3D_NO_ASYNC
+    bool isNew3DS = false;
+    APT_CheckNew3DS(&isNew3DS);
+    if (!isNew3DS && sNumSlots >= 2) {
+        s32 prio = 0x30;
+        svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+        APT_SetAppCpuTimeLimit(60); /* porcentaje del nucleo 1 que puede usar la aplicacion (como el audio) */
+        LightSemaphore_Init(&sJobSem, 0, 3);
+        sAsync = threadCreate(WorkerMain, NULL, 32 * 1024, prio, 1, true) != NULL;
+    }
+#endif
+    gNtrListFreeHook = ListFree;
 }
 
 void Gpu3D_Init(void)
@@ -883,7 +1152,7 @@ void Gpu3D_Init(void)
     shaderProgramInit(&sProgram);
     shaderProgramSetVsh(&sProgram, &sShader->DVLE[0]);
     sReadback = linearAlloc(TARGET_W * TARGET_H * 4);
-    sVerts = linearAlloc(MAX_VERTS * sizeof(GpuVertex));
+    InitSlots();
 #ifndef GPU3D_DEBUG_SOFTWARE
     gNtrRender3DHook = Submit;
 #endif

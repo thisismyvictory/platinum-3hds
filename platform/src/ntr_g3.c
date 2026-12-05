@@ -16,8 +16,21 @@
 
 #include "ntr_g3_internal.h"
 #include "ntr_shim.h"
+#include "ntr_gecnt.h"
+
+/* Perfil de tiempos de la geometria: se activa con  make EXTRA_CFLAGS=-DNTR_GE_PROFILE
+ * Cada medicion cuesta ~1,7 us (una llamada al reloj del sistema en la 3DS), por eso
+ * no esta activo por defecto. Los resultados van a las columnas t_* del log. */
+#ifdef NTR_GE_PROFILE
+#define PT_BEGIN(v) u64 v = NtrHost_Ticks()
+#define PT_END(k, v) GECNT(k, NtrHost_Ticks() - (v))
+#else
+#define PT_BEGIN(v) ((void)0)
+#define PT_END(k, v) ((void)0)
+#endif
 
 u64 gNtrRasterTicks;
+uint32_t gNtrGeCnt[GC_N];
 
 /* 3D control/status registers live in the emulated I/O image. */
 #define DISP3DCNT NTR_IO16(0x060)
@@ -66,6 +79,8 @@ static struct {
     u16 lightColor[4];
     u32 viewport;
     float wideX, wideY; /* widescreen clip space scale (NtrG3Polygon) */
+    float wxs, wys; /* wideX / 4096, wideY / 4096: de fx12 a clip float en un solo producto */
+    s32 wxFix, wyFix; /* wideX, wideY en 16.16, para las banderas de recorte en enteros */
 
     int primType;
     int primCount; /* vertices submitted since BEGIN */
@@ -79,7 +94,21 @@ static struct {
     fx16 vecTestResult[3];
 } ge;
 
-NtrG3PolyList gNtrG3Polys;
+NtrG3PolyList gNtrG3PolyBuf[2];
+NtrG3PolyList *gNtrG3Cur = &gNtrG3PolyBuf[0];
+void (*gNtrListFreeHook)(const NtrG3PolyList *list);
+
+/* Pasa a llenar la otra lista (la que ya no usa nadie). */
+void NtrG3_FlipLists(void)
+{
+    NtrG3PolyList *next = gNtrG3Cur == &gNtrG3PolyBuf[0] ? &gNtrG3PolyBuf[1] : &gNtrG3PolyBuf[0];
+    if (gNtrListFreeHook != NULL) {
+        gNtrListFreeHook(next);
+    }
+    next->count = 0;
+    next->vertexCount = 0;
+    gNtrG3Cur = next;
+}
 
 /* Matrix helpers -------------------------------------------------------------- */
 
@@ -94,6 +123,7 @@ static void MtxIdentity(Mtx *m)
 /* r = a * b */
 static void MtxMul(const Mtx *a, const Mtx *b, Mtx *r)
 {
+    GECNT(GC_MTXMUL, 1);
     Mtx t;
     for (int i = 0; i < 4; i++) {
         for (int j = 0; j < 4; j++) {
@@ -171,6 +201,10 @@ static void UpdateWide(void)
     } else {
         ge.wideX = ge.wideY = 1.0f;
     }
+    ge.wxs = ge.wideX / 4096.0f;
+    ge.wys = ge.wideY / 4096.0f;
+    ge.wxFix = (s32)(ge.wideX * 65536.0f + 0.5f);
+    ge.wyFix = (s32)(ge.wideY * 65536.0f + 0.5f);
 }
 
 /* x / 31, rounding toward zero like C division, without a divide (the ARM11
@@ -206,6 +240,7 @@ static struct {
     u32 lights; /* the enabled lights the terms are for */
     s32 base[3];
     u32 difLc[4][3], speLc[4][3];
+    BOOL speOn[4]; /* alguna componente especular de la luz es distinta de cero */
 } sLit = { TRUE };
 
 /* x / 31 for x >= 0 (as Div31). */
@@ -232,12 +267,34 @@ static void UpdateLighting(u32 lights)
             }
         }
     }
+    for (int i = 0; i < 4; i++) {
+        sLit.speOn[i] = (sLit.speLc[i][0] | sLit.speLc[i][1] | sLit.speLc[i][2]) != 0;
+    }
     sLit.lights = lights;
     sLit.dirty = FALSE;
 }
 
+#ifdef NTR_GE_PROFILE
+static void LightImpl(s32 nx, s32 ny, s32 nz);
 static void Light(s32 nx, s32 ny, s32 nz)
 {
+    static u32 sLightN;
+    if ((++sLightN & 3) != 0) {
+        LightImpl(nx, ny, nz);
+        return;
+    }
+    u64 t = NtrHost_Ticks();
+    LightImpl(nx, ny, nz);
+    GECNT(GC_T_LIGHT, (NtrHost_Ticks() - t) * 4);
+}
+
+static void LightImpl(s32 nx, s32 ny, s32 nz)
+{
+#else
+static void Light(s32 nx, s32 ny, s32 nz)
+{
+#endif
+    GECNT(GC_LIGHTS, 1);
     u32 lights = ge.polyAttr & 15;
     if (sLit.dirty || sLit.lights != lights) {
         UpdateLighting(lights);
@@ -259,8 +316,10 @@ static void Light(s32 nx, s32 ny, s32 nz)
             diffuse = 0;
         }
         /* Half vector between the light and the line of sight (0, 0, -1). */
+        s32 shine = 0;
+        if (sLit.speOn[i]) {
         s32 h[3] = { l[0] / 2, l[1] / 2, (l[2] - FX32_ONE) / 2 };
-        s32 shine = -(s32)(((s64)h[0] * n[0] + (s64)h[1] * n[1] + (s64)h[2] * n[2]) >> 12);
+        shine = -(s32)(((s64)h[0] * n[0] + (s64)h[1] * n[1] + (s64)h[2] * n[2]) >> 12);
         if (shine < 0) {
             shine = 0;
         }
@@ -274,6 +333,7 @@ static void Light(s32 nx, s32 ny, s32 nz)
                 idx = 127;
             }
             shine = ge.shininess[idx] << 4;
+        }
         }
         for (int k = 0; k < 3; k++) {
             acc[k] += (s32)(Div31u(sLit.speLc[i][k] * (u32)shine) + Div31u(sLit.difLc[i][k] * (u32)diffuse));
@@ -334,8 +394,30 @@ static int ClipAgainst(NtrG3Vertex *in, int n, NtrG3Vertex *out, int axis, int s
     return m;
 }
 
+#ifdef NTR_GE_PROFILE
+/* Muestreo: 1 de cada 4 vertices (SubmitVertex marca sSample). */
+static int sSample;
+static u32 sSampleN;
+
+static void EmitPolygonImpl(RingVertex *const *pv, int n);
 static void EmitPolygon(RingVertex *const *pv, int n)
 {
+    if (!sSample) {
+        EmitPolygonImpl(pv, n);
+        return;
+    }
+    u64 t = NtrHost_Ticks();
+    EmitPolygonImpl(pv, n);
+    GECNT(GC_T_POLY, (NtrHost_Ticks() - t) * 4);
+}
+
+static void EmitPolygonImpl(RingVertex *const *pv, int n)
+{
+#else
+static void EmitPolygon(RingVertex *const *pv, int n)
+{
+#endif
+    GECNT(GC_POLY_IN, 1);
     /* Polygons entirely beyond one side of the view are dropped (beyond the
      * near or far plane they would be clipped away). Checked first, as most
      * of a scene's polygons are: the game draws whole map blocks around the
@@ -346,6 +428,7 @@ static void EmitPolygon(RingVertex *const *pv, int n)
         any |= pv[i]->clip;
     }
     if (all != 0) {
+        GECNT(GC_D_CLIP, 1);
         return;
     }
 
@@ -383,17 +466,21 @@ static void EmitPolygon(RingVertex *const *pv, int n)
     }
     BOOL front = area > 0;
     if (area == 0) {
+        GECNT(GC_D_DEG, 1);
         return; /* degenerate */
     }
     if (front && !(ge.polyAttr & REG_G3_POLYGON_ATTR_FR_MASK)) {
+        GECNT(GC_D_CULL, 1);
         return;
     }
     if (!front && !(ge.polyAttr & REG_G3_POLYGON_ATTR_BK_MASK)) {
+        GECNT(GC_D_CULL, 1);
         return;
     }
 
     /* Polygons crossing the far plane are dropped unless far clipping is on. */
     if (!(ge.polyAttr & REG_G3_POLYGON_ATTR_FC_MASK) && (any & CLIP_FAR)) {
+        GECNT(GC_D_FAR, 1);
         return;
     }
 
@@ -432,6 +519,7 @@ static void EmitPolygon(RingVertex *const *pv, int n)
         }
     }
     if (n < 3) {
+        GECNT(GC_D_NCLIP, 1);
         return;
     }
 
@@ -454,12 +542,32 @@ static void EmitPolygon(RingVertex *const *pv, int n)
         list->verts[list->vertexCount + i] = *out[i];
     }
     list->vertexCount += n;
+    GECNT(GC_POLY_OUT, 1);
     LISTRAM_COUNT = (u16)list->count;
     VTXRAM_COUNT = (u16)list->vertexCount;
 }
 
+#ifdef NTR_GE_PROFILE
+static void SubmitVertexImpl(s32 x, s32 y, s32 z);
 static void SubmitVertex(s32 x, s32 y, s32 z)
 {
+    sSample = (++sSampleN & 3) == 0;
+    if (!sSample) {
+        SubmitVertexImpl(x, y, z);
+        return;
+    }
+    u64 t = NtrHost_Ticks();
+    SubmitVertexImpl(x, y, z);
+    GECNT(GC_T_VERT, (NtrHost_Ticks() - t) * 4);
+}
+
+static void SubmitVertexImpl(s32 x, s32 y, s32 z)
+{
+#else
+static void SubmitVertex(s32 x, s32 y, s32 z)
+{
+#endif
+    GECNT(GC_VERTS, 1);
     ge.vx = x;
     ge.vy = y;
     ge.vz = z;
@@ -475,7 +583,11 @@ static void SubmitVertex(s32 x, s32 y, s32 z)
      * ring (a quad strip's quad: the two before and the two newest). */
     RingVertex *v = &ge.ring[ge.ringNext];
     ge.ringNext = (ge.ringNext + 1) & 3;
+#ifdef NTR_CLIP_FLOAT
     float cx = c[0] / 4096.0f * ge.wideX, cy = c[1] / 4096.0f * ge.wideY, cz = c[2] / 4096.0f, cw = c[3] / 4096.0f;
+#else
+    float cx = c[0] * ge.wxs, cy = c[1] * ge.wys, cz = c[2] * (1.0f / 4096.0f), cw = c[3] * (1.0f / 4096.0f);
+#endif
     v->v.c[0] = cx;
     v->v.c[1] = cy;
     v->v.c[2] = cz;
@@ -485,8 +597,18 @@ static void SubmitVertex(s32 x, s32 y, s32 z)
     }
     v->v.s = (float)ge.genS;
     v->v.t = (float)ge.genT;
+#ifdef NTR_CLIP_FLOAT
     v->clip = (cx < -cw ? CLIP_LEFT : 0) | (cx > cw ? CLIP_RIGHT : 0) | (cy < -cw ? CLIP_BOTTOM : 0) | (cy > cw ? CLIP_TOP : 0)
         | (cz < -cw ? CLIP_NEAR : 0) | (cz > cw ? CLIP_FAR : 0);
+#else
+    /* Las banderas de recorte con enteros (16.16): comparar floats en la CPU de la Old 3DS
+     * obliga a esperar al coprocesador de coma flotante en cada comparacion. Equivale a
+     * comparar cx, cy, cz con -cw y cw; x e y usan wideX/wideY redondeados a 16.16. */
+    s64 w16 = (s64)c[3] << 16;
+    s64 x16 = (s64)c[0] * ge.wxFix, y16 = (s64)c[1] * ge.wyFix, z16 = (s64)c[2] << 16;
+    v->clip = (x16 < -w16 ? CLIP_LEFT : 0) | (x16 > w16 ? CLIP_RIGHT : 0) | (y16 < -w16 ? CLIP_BOTTOM : 0) | (y16 > w16 ? CLIP_TOP : 0)
+        | (z16 < -w16 ? CLIP_NEAR : 0) | (z16 > w16 ? CLIP_FAR : 0);
+#endif
     v->projected = FALSE;
 
     int i = ge.primCount++;
@@ -620,6 +742,7 @@ u32 gNtrGeFifoWords, gNtrGeFifoOps[256], gNtrGeFifoFromBlocks; /* words and comm
 void NtrGe_Execute(u32 op, const u32 *p)
 {
     Mtx m;
+    GECNT(GC_CMDS, 1);
 #ifdef NTR_DEBUG_HOOKS
     gNtrGeOpCount[op & 0xff]++;
     if (getenv("PORT_TEXMTX")) {
@@ -857,8 +980,7 @@ void NtrGe_Execute(u32 op, const u32 *p)
             NtrRaster_Render(&gNtrG3Polys, p[0]);
             gNtrRasterTicks += NtrHost_Ticks() - t0;
         }
-        gNtrG3Polys.count = 0;
-        gNtrG3Polys.vertexCount = 0;
+        NtrG3_FlipLists();
         break;
     case G3OP_VIEWPORT:
 #ifdef NTR_DEBUG_HOOKS
@@ -948,8 +1070,8 @@ static void NextPackedOp(void)
 #define DL_MIN_WORDS 128
 #define DL_CACHE 64
 #define DL_REPLAY 5
-#define DL_MAX_CHUNKS 32
-#define DL_CHUNK_WORDS 96 /* chunks are at least this long (but the last) */
+#define DL_MAX_CHUNKS 64
+#define DL_CHUNK_WORDS 48 /* chunks are at least this long (but the last) */
 
 typedef struct DlPart {
     s32 lo[3], hi[3]; /* bounding box of the vertices (fx12, object space) */
@@ -1154,6 +1276,11 @@ static void ScanList(DlInfo *d, u32 first, const u32 *w0, u32 count)
  * space SubmitVertex makes, widescreen scale included). The corners follow
  * from one corner and the box's edges, as clip space is linear; a small
  * margin covers the rounding of that and of the fixed-point transform. */
+/* Interruptores para comprobar que una optimizacion no causa un fallo visual (se activan con
+ * make EXTRA_CFLAGS="-DNTR_CULL_FLOAT -DNTR_CLIP_FLOAT" y touch de este archivo):
+ *   NTR_CULL_FLOAT: descarte por caja con floats (como antes)
+ *   NTR_CLIP_FLOAT: banderas de recorte de cada vertice con floats (como antes) */
+#ifdef NTR_CULL_FLOAT
 static BOOL PartOutsideView(const DlPart *d)
 {
     if (!d->any) {
@@ -1183,6 +1310,44 @@ static BOOL PartOutsideView(const DlPart *d)
     }
     return out != 0;
 }
+#else
+/* Es la caja de la lista (o del trozo) toda fuera de la vista? Antes en floats (unos 12 us por llamada en
+ * la Old 3DS, por las comparaciones de coma flotante); ahora todo en enteros de 64 bits, en unidades de 2^-24
+ * de clip: la esquina inicial y los tres bordes se multiplican por la matriz una vez, y cada esquina es una
+ * suma de ellos. Mismo criterio conservador que antes (margen relativo ~1e-4 y absoluto 1e-3): probado con
+ * 3 millones de cajas y matrices aleatorias contra una referencia exacta, sin ningun descarte falso. */
+static inline s64 AbsS64(s64 v)
+{
+    return v < 0 ? -v : v;
+}
+
+static BOOL PartOutsideView(const DlPart *d)
+{
+    if (!d->any) {
+        return TRUE;
+    }
+    const Mtx *m = ClipMtx();
+    s64 base[4], edge[3][4];
+    for (int j = 0; j < 4; j++) {
+        base[j] = (s64)d->lo[0] * m->m[0][j] + (s64)d->lo[1] * m->m[1][j] + (s64)d->lo[2] * m->m[2][j] + (s64)FX32_ONE * m->m[3][j];
+        for (int k = 0; k < 3; k++) {
+            edge[k][j] = (s64)(d->hi[k] - d->lo[k]) * m->m[k][j];
+        }
+    }
+    u32 out = 0x3f;
+    for (int i = 0; i < 8 && out != 0; i++) {
+        s64 sum[4];
+        for (int j = 0; j < 4; j++) {
+            sum[j] = base[j] + ((i & 1) ? edge[0][j] : 0) + ((i & 2) ? edge[1][j] : 0) + ((i & 4) ? edge[2][j] : 0);
+        }
+        s64 x = (sum[0] * ge.wxFix) >> 16, y = (sum[1] * ge.wyFix) >> 16, z = sum[2], w = sum[3];
+        s64 margin = ((AbsS64(x) + AbsS64(y) + AbsS64(z) + AbsS64(w)) >> 13) + 16777;
+        out &= (x < -w - margin ? 1u : 0) | (x > w + margin ? 2u : 0) | (y < -w - margin ? 4u : 0) | (y > w + margin ? 8u : 0)
+            | (z < -w - margin ? 16u : 0) | (z > w + margin ? 32u : 0);
+    }
+    return out != 0;
+}
+#endif
 
 /* Sets what a skipped part leaves behind, in its order. */
 static void ReplayPart(const DlPart *d)
@@ -1224,7 +1389,11 @@ static void DecodeBlock(const u32 *w, u32 count);
  * so), with none of its parameters yet, else 0. */
 static BOOL RunListInView(u32 first, const u32 *w, u32 count)
 {
+    GECNT(GC_LISTS, 1);
+    GECNT(GC_HASHWORDS, count);
+    PT_BEGIN(tHash);
     u32 hash = HashList(w, count) ^ first;
+    PT_END(GC_T_HASH, tHash);
     DlInfo *d = NULL, *oldest = &sDl[0];
     for (int i = 0; i < DL_CACHE; i++) {
         if (sDl[i].ptr == w && sDl[i].first == first && sDl[i].count == count && sDl[i].hash == hash) {
@@ -1236,6 +1405,8 @@ static BOOL RunListInView(u32 first, const u32 *w, u32 count)
         }
     }
     if (d == NULL) {
+        GECNT(GC_SCANS, 1);
+        GECNT(GC_SCANWORDS, count);
         d = oldest;
         d->ptr = w;
         d->first = first;
@@ -1245,9 +1416,14 @@ static BOOL RunListInView(u32 first, const u32 *w, u32 count)
     }
     d->lastUse = ++sDlClock;
     if (!d->cullable) {
+        GECNT(GC_NOCULL, 1);
         return FALSE;
     }
-    if (PartOutsideView(&d->all)) {
+    PT_BEGIN(tCull);
+    BOOL outAll = PartOutsideView(&d->all);
+    PT_END(GC_T_CULL, tCull);
+    if (outAll) {
+        GECNT(GC_CULLED, 1);
 #ifdef NTR_DEBUG_HOOKS
         gNtrDlCulled++;
 #endif
@@ -1255,7 +1431,9 @@ static BOOL RunListInView(u32 first, const u32 *w, u32 count)
             fifo.need = 0; /* the pending first command is the list's */
             fifo.ops = 0;
         }
+        PT_BEGIN(tRep);
         ReplayPart(&d->all);
+        PT_END(GC_T_REPLAY, tRep);
         return TRUE;
     }
 #ifdef NTR_DEBUG_HOOKS
@@ -1266,20 +1444,29 @@ static BOOL RunListInView(u32 first, const u32 *w, u32 count)
     }
     for (int i = 0; i < d->numChunks; i++) {
         const DlChunk *c = &d->chunks[i];
-        if (PartOutsideView(&c->part)) {
+        PT_BEGIN(tC);
+        BOOL outC = PartOutsideView(&c->part);
+        PT_END(GC_T_CULL, tC);
+        if (outC) {
 #ifdef NTR_DEBUG_HOOKS
             gNtrDlChunksSkipped++;
 #endif
+            GECNT(GC_CHUNK_SKIP, 1);
             if (i == 0 && first != 0) {
                 fifo.need = 0;
                 fifo.ops = 0;
             }
+            PT_BEGIN(tR);
             ReplayPart(&c->part);
+            PT_END(GC_T_REPLAY, tR);
         } else {
+            GECNT(GC_CHUNK_DRAWN, 1);
 #ifdef NTR_DEBUG_HOOKS
             gNtrDlChunksDrawn++;
 #endif
+            PT_BEGIN(tDr);
             DecodeBlock(w + c->start, c->end - c->start);
+            PT_END(GC_T_DRAW, tDr);
         }
     }
     return TRUE;
@@ -1302,6 +1489,8 @@ static void FeedFifo(const u32 *w, u32 count)
     if (gNtrDebugSkip & NTR_SKIP_GEOMETRY) {
         return;
     }
+    GECNT(GC_FEEDS, 1);
+    GECNT(GC_FEEDWORDS, count);
     u64 t0 = NtrHost_Ticks();
     FeedFifoTimed(w, count);
     gNtrGeTicks += NtrHost_Ticks() - t0;
@@ -1326,12 +1515,59 @@ static void FeedFifoTimed(const u32 *w, u32 count)
             }
         }
     }
+    PT_BEGIN(tDec);
     DecodeBlock(w, count);
+    PT_END(GC_T_DEC, tDec);
 }
 
 /* Command words: whole commands are run with their parameters read in place;
  * the word-at-a-time state machine (NtrGe_FifoWrite) finishes a command split
  * across blocks. */
+/* Un comando que va por NtrGe_Execute. Con NTR_GE_PROFILE cuenta los comandos por tipo y mide
+ * (1 de cada 4) los que no son vertices, normales ni SWAP_BUFFERS (esos ya tienen su medicion). */
+static void ExecOp(u32 op, const u32 *p)
+{
+#ifdef NTR_GE_PROFILE
+    switch (op) {
+    case G3OP_COLOR:
+        GECNT(GC_N_COLOR, 1);
+        break;
+    case G3OP_TEXCOORD:
+        GECNT(GC_N_TEXC, 1);
+        break;
+    case G3OP_MTX_MODE: case G3OP_MTX_PUSH: case G3OP_MTX_POP: case G3OP_MTX_STORE: case G3OP_MTX_RESTORE:
+    case G3OP_MTX_IDENTITY: case G3OP_MTX_LOAD_4x4: case G3OP_MTX_LOAD_4x3: case G3OP_MTX_MULT_4x4:
+    case G3OP_MTX_MULT_4x3: case G3OP_MTX_MULT_3x3: case G3OP_MTX_SCALE: case G3OP_MTX_TRANS:
+        GECNT(GC_N_MTXOPS, 1);
+        break;
+    case G3OP_POLYGON_ATTR: case G3OP_TEXIMAGE_PARAM: case G3OP_TEXPLTT_BASE: case G3OP_DIF_AMB:
+    case G3OP_SPE_EMI: case G3OP_LIGHT_VECTOR: case G3OP_LIGHT_COLOR: case G3OP_SHININESS: case G3OP_VIEWPORT:
+        GECNT(GC_N_STATE, 1);
+        break;
+    case G3OP_BEGIN: case G3OP_END:
+        GECNT(GC_N_BEGIN, 1);
+        break;
+    default:
+        break;
+    }
+    if (op == G3OP_VTX_10 || op == G3OP_VTX_DIFF || op == G3OP_VTX_16 || op == G3OP_VTX_XY || op == G3OP_VTX_XZ
+        || op == G3OP_VTX_YZ || op == G3OP_NORMAL || op == G3OP_SWAP_BUFFERS) {
+        NtrGe_Execute(op, p);
+        return;
+    }
+    static u32 sExN;
+    if ((++sExN & 3) != 0) {
+        NtrGe_Execute(op, p);
+        return;
+    }
+    u64 t = NtrHost_Ticks();
+    NtrGe_Execute(op, p);
+    GECNT(GC_T_EXEC, (NtrHost_Ticks() - t) * 4);
+#else
+    NtrGe_Execute(op, p);
+#endif
+}
+
 static void DecodeBlock(const u32 *w, u32 count)
 {
     const u32 *end = w + count;
@@ -1371,9 +1607,40 @@ static void DecodeBlock(const u32 *w, u32 count)
                     GE_COUNT(op);
                     ge.s = (s16)(p0 & 0xffff);
                     ge.t = (s16)(p0 >> 16);
+#ifdef NTR_GE_PROFILE
+                    {
+                        static u32 sTcN;
+                        if ((++sTcN & 3) == 0) {
+                            u64 tt = NtrHost_Ticks();
+                            TexCoordFromTexCoord();
+                            GECNT(GC_T_TCOORD, (NtrHost_Ticks() - tt) * 4);
+                        } else {
+                            TexCoordFromTexCoord();
+                        }
+                        GECNT(GC_N_TEXC, 1);
+                    }
+#else
                     TexCoordFromTexCoord();
+#endif
                     w++;
                     continue;
+                case G3OP_COLOR:
+                    GE_COUNT(op);
+                    ge.color[0] = p0 & 31;
+                    ge.color[1] = (p0 >> 5) & 31;
+                    ge.color[2] = (p0 >> 10) & 31;
+                    w++;
+                    continue;
+                case G3OP_NORMAL: {
+                    GE_COUNT(op);
+                    s32 nx = Sext(p0, 10) << 3, ny = Sext(p0 >> 10, 10) << 3, nz = Sext(p0 >> 20, 10) << 3;
+                    if ((ge.texImage >> 30) == GX_TEXGEN_NORMAL) {
+                        TexCoordFromVector(nx, ny, nz);
+                    }
+                    Light(nx, ny, nz);
+                    w++;
+                    continue;
+                }
                 case G3OP_VTX_XY:
                     GE_COUNT(op);
                     SubmitVertex((s16)(p0 & 0xffff), (s16)(p0 >> 16), ge.vz);
@@ -1404,10 +1671,10 @@ static void DecodeBlock(const u32 *w, u32 count)
             int n = ParamCount(op);
             if (n == 0) {
                 GE_PATH(0);
-                NtrGe_Execute(op, NULL);
+                ExecOp(op, NULL);
             } else if (end - w >= n) {
                 GE_PATH(0);
-                NtrGe_Execute(op, w);
+                ExecOp(op, w);
                 w += n;
             } else {
                 fifo.ops = ops;

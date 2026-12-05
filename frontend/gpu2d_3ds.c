@@ -154,13 +154,26 @@ bool Gpu2D_EngineHasNewLayers(int engine)
     return !sEngines[engine].software && sEngines[engine].comp.changedBg != 0;
 }
 
+#include <3ds.h>
+
+/* Diagnostico (frames.txt v14): tiempo en Ntr_ComposeEnd y capas de fondo repintadas, por motor. */
+u64 gPortComposeEndTk[2];
+u32 gPortChangedAny[2], gPortChangedBg[2][4];
+
 void Gpu2D_EndEngine(int engine)
 {
     EngineImages *s = &sEngines[engine];
     sLateSoftware[engine] = false;
     if (!s->software) {
         NtrLayerImages images = { { s->bg[0], s->bg[1], s->bg[2], s->bg[3] }, s->obj, LAYER_TEX_W, s->objWin };
+        u64 t0 = svcGetSystemTick();
         s->software = sLateSoftware[engine] = !Ntr_ComposeEnd(engine, &images, &s->comp);
+        gPortComposeEndTk[engine] += svcGetSystemTick() - t0;
+        u32 changed = (u32)s->comp.changedBg;
+        gPortChangedAny[engine] += changed != 0;
+        for (int b = 0; b < 4; b++) {
+            gPortChangedBg[engine][b] += (changed >> b) & 1;
+        }
     }
 }
 

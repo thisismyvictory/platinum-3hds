@@ -106,6 +106,7 @@ typedef struct PortFrameLog {
 
 PortFrameLog gPortFrameLog = { 0x474f4c46 };
 static u64 sLastFlushTicks, sLastGeTicks, sLastRasterTicks, sLastFsTicks, sLastLzTicks, sLastSoundWaitTicks;
+#include "framelog_sd.h"
 
 static u16 To10Us(u64 ticks)
 {
@@ -160,42 +161,63 @@ static void WorkerMain(void *arg)
     }
 }
 
+/* Diagnostico (frames.txt v17): 1 si el hilo auxiliar de composicion 2D esta en marcha. */
+int gPortWorkerOn;
+
 static void StartWorker(void)
 {
     bool isNew3DS = false;
     APT_CheckNew3DS(&isNew3DS);
+#ifndef PORT_OLD_3DS_WORKER
     if (!isNew3DS) {
         return;
+    }
+#endif
+    if (!isNew3DS) {
+        /* Old 3DS: el hilo va al nucleo 1, que comparten el audio y el raster 3D asincrono. Para crear hilos ahi hay que
+         * fijar antes la parte de ese nucleo que puede usar la aplicacion (el mismo 60 % que usan el audio y el raster). */
+        APT_SetAppCpuTimeLimit(60);
     }
     LightEvent_Init(&sWorkStart, RESET_ONESHOT);
     LightEvent_Init(&sWorkDone, RESET_ONESHOT);
     s32 prio = 0x30;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-    sWorker = threadCreate(WorkerMain, NULL, 64 * 1024, prio, 2, false);
+    sWorker = threadCreate(WorkerMain, NULL, 64 * 1024, prio, isNew3DS ? 2 : 1, false);
     gPortPerf.flags |= 2 | (sWorker != NULL ? 1 : 0);
+    gPortWorkerOn = sWorker != NULL;
 }
 
 /* The worker starts on its half while the main thread draws the 3D frame,
  * then does its own half (FinishScreens). */
+/* Diagnostico (frames.txt v15): ticks en las partes de FinishScreens (0 Gpu2D_Work(1), 1 espera al hilo,
+ * 2 cierre de los motores, 3 Gpu2D_End) y en StartScreens (4). */
+u64 gPortFinTk[5];
+
 static void StartScreens(void)
 {
+    u64 t0 = svcGetSystemTick();
     Gpu2D_Begin();
     if (sWorker != NULL) {
         sWorkerJob = 0;
         LightEvent_Signal(&sWorkStart);
     }
+    gPortFinTk[4] += svcGetSystemTick() - t0;
 }
 
 static void FinishScreens(void)
 {
+    u64 t0 = svcGetSystemTick(), t1, t2, t3;
     if (sWorker == NULL) {
         Gpu2D_Work(0);
         Gpu2D_Work(1);
+        t1 = t2 = svcGetSystemTick();
         Gpu2D_EndEngine(0);
         Gpu2D_EndEngine(1);
     } else {
         Gpu2D_Work(1);
+        t1 = svcGetSystemTick();
         LightEvent_Wait(&sWorkDone);
+        t2 = svcGetSystemTick();
         /* Both engines finished at once only when both have new layers:
          * otherwise handing one to the worker costs more than it saves. */
         if (Gpu2D_EngineHasNewLayers(0) && Gpu2D_EngineHasNewLayers(1)) {
@@ -208,7 +230,12 @@ static void FinishScreens(void)
             Gpu2D_EndEngine(1);
         }
     }
+    t3 = svcGetSystemTick();
     Gpu2D_End();
+    gPortFinTk[0] += t1 - t0;
+    gPortFinTk[1] += t2 - t1;
+    gPortFinTk[2] += t3 - t2;
+    gPortFinTk[3] += svcGetSystemTick() - t3;
 }
 
 /* Sound -------------------------------------------------------------------- */
@@ -327,12 +354,16 @@ static void StartSound(bool threaded)
     if (threaded && sAudioOn) {
         LightEvent_Init(&sAudioEvent, RESET_ONESHOT);
         /* Above the game's priority, on the New 3DS's spare core (with the
-         * 2D worker) or else beside the game. */
+         * 2D worker). On the Old 3DS: on the system core (1), which needs a CPU
+         * time limit for the application; or else beside the game. */
         bool isNew3DS = false;
         APT_CheckNew3DS(&isNew3DS);
         s32 prio = 0x30;
         svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-        sAudioThread = threadCreate(AudioMain, NULL, 32 * 1024, prio - 1, isNew3DS ? 2 : 0, false);
+        if (!isNew3DS) {
+            APT_SetAppCpuTimeLimit(60); /* percent of core 1 the application may use */
+        }
+        sAudioThread = threadCreate(AudioMain, NULL, 32 * 1024, prio - 1, isNew3DS ? 2 : 1, false);
         if (sAudioThread == NULL) {
             sAudioThread = threadCreate(AudioMain, NULL, 32 * 1024, prio - 1, 0, false);
         }
@@ -615,6 +646,12 @@ static void LoadTestScript(void)
 #define FRAME_TICKS ((u64)(SYSCLOCK_ARM11 / 59.8261)) /* the 3DS screens' refresh */
 static u64 sFrameDue;
 
+/* Medicion de la espera de BeginFrame (las lee framelog_sd.h en el "# resumen"):
+ * ahead = frames adelantados (esperan al VBlank), behind = frames atrasados (esperan a la GPU),
+ * draw / proc = tiempo de dibujo de la GPU y de proceso de citro3d, en us. */
+u64 gPortWaitAheadTk, gPortWaitBehindTk, gPortDrawUs, gPortProcUs;
+u32 gPortAheadFrames;
+
 static void BeginFrame(void)
 {
     u64 now = svcGetSystemTick();
@@ -623,11 +660,16 @@ static void BeginFrame(void)
     }
     if (now < sFrameDue) {
         C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+        gPortWaitAheadTk += svcGetSystemTick() - now;
+        gPortAheadFrames++;
         sFrameDue = svcGetSystemTick() + FRAME_TICKS;
     } else {
         C3D_FrameBegin(0);
+        gPortWaitBehindTk += svcGetSystemTick() - now;
         sFrameDue += FRAME_TICKS;
     }
+    gPortDrawUs += (u64)(C3D_GetDrawingTime() * 1000.0f);
+    gPortProcUs += (u64)(C3D_GetProcessingTime() * 1000.0f);
 }
 
 void NtrHost_VBlank(void)
@@ -811,6 +853,7 @@ void NtrHost_VBlank(void)
                 lastTex[k] = nowTex[k];
             }
         }
+        SdLogAdd(i);
         gPortFrameLog.count++;
     }
     sLastFlushTicks = gGpuFlushTicks;

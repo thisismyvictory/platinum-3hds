@@ -5,9 +5,14 @@
  */
 #include "ntr_shim.h"
 
+/* Diagnostico (frames.txt v14): cuantas veces se arranco y se apago el driver y si esta activo. */
+u32 gNtrWvrStartups, gNtrWvrTerminates, gNtrWvrActive;
+
 WVRResult WVR_StartUpAsync(GXVRamARM7 vram, WVRCallbackFunc callback, void *arg)
 {
     (void)vram;
+    gNtrWvrStartups++;
+    gNtrWvrActive = 1;
     if (callback != NULL) {
         callback(arg, WVR_RESULT_SUCCESS);
     }
@@ -16,6 +21,8 @@ WVRResult WVR_StartUpAsync(GXVRamARM7 vram, WVRCallbackFunc callback, void *arg)
 
 WVRResult WVR_TerminateAsync(WVRCallbackFunc callback, void *arg)
 {
+    gNtrWvrTerminates++;
+    gNtrWvrActive = 0;
     if (callback != NULL) {
         callback(arg, WVR_RESULT_SUCCESS);
     }
