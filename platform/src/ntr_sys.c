@@ -420,6 +420,51 @@ BOOL FS_ConvertPathToFileID(FSFileID *id, const char *path)
     return TRUE;
 }
 
+#include <dirent.h>
+#include <strings.h>
+
+/* The NitroSDK matched file names without regard to case, and the ROM keeps
+ * some in lower case (data/pl_wm.nclr) that the game asks for in upper case
+ * (data/pl_wm.NCLR). The 3DS file system is case sensitive, so the open
+ * failed without a word and the game read an unfilled buffer. This finds the
+ * file's real spelling, one path component at a time. */
+static BOOL ResolvePathCase(const char *path, char *out, size_t outSize)
+{
+    char dir[320];
+    out[0] = '\0';
+    while (*path != '\0') {
+        if (*path == '/') {
+            path++;
+            continue;
+        }
+        const char *end = strchr(path, '/');
+        size_t len = end != NULL ? (size_t)(end - path) : strlen(path);
+        snprintf(dir, sizeof(dir), "%s/%s", sRoot, out);
+        DIR *d = opendir(dir);
+        if (d == NULL) {
+            return FALSE;
+        }
+        char name[128];
+        BOOL found = FALSE;
+        struct dirent *ent;
+        while (!found && (ent = readdir(d)) != NULL) {
+            if (strlen(ent->d_name) == len && len < sizeof(name)
+                && strncasecmp(ent->d_name, path, len) == 0) {
+                snprintf(name, sizeof(name), "%s", ent->d_name);
+                found = TRUE;
+            }
+        }
+        closedir(d);
+        size_t used = strlen(out);
+        if (!found || used + len + 2 > outSize) {
+            return FALSE;
+        }
+        snprintf(out + used, outSize - used, "%s%s", used != 0 ? "/" : "", name);
+        path += len;
+    }
+    return out[0] != '\0';
+}
+
 /* The table entry of a ROM file, made the first time. The game's entries
  * keep the file open (the prefetching thread opens its own). */
 static int OpenEntry(const char *path, BOOL forGame)
@@ -431,13 +476,24 @@ static int OpenEntry(const char *path, BOOL forGame)
     int i;
     for (i = 0; i < sNumFiles && strcmp(sFiles[i].path, path) != 0; i++) {
     }
+    if (i == sNumFiles) { /* the game may spell it with other case than the entry */
+        for (i = 0; i < sNumFiles && strcasecmp(sFiles[i].path, path) != 0; i++) {
+        }
+    }
     if (i < sNumFiles && (sFiles[i].f != NULL || !forGame)) {
         return i;
     }
     char full[512];
-    snprintf(full, sizeof(full), "%s/%s", sRoot, path);
+    char real[sizeof(sFiles[0].path)];
+    const char *name = i < sNumFiles ? sFiles[i].path : path; /* entries keep the real spelling */
+    snprintf(full, sizeof(full), "%s/%s", sRoot, name);
     FILE *f = fopen(full, "rb");
-    if (f == NULL || (i == sNumFiles && sNumFiles == FS_MAX_FILES) || strlen(path) >= sizeof(sFiles[0].path)) {
+    if (f == NULL && ResolvePathCase(name, real, sizeof(real))) {
+        name = real;
+        snprintf(full, sizeof(full), "%s/%s", sRoot, name);
+        f = fopen(full, "rb");
+    }
+    if (f == NULL || (i == sNumFiles && sNumFiles == FS_MAX_FILES) || strlen(name) >= sizeof(sFiles[0].path)) {
         if (forGame) {
             fprintf(stderr, "FS_OpenFile: cannot open %s\n", full);
             NoteTrouble(&gNtrFsTrouble.openFailures, full);
@@ -459,7 +515,7 @@ static int OpenEntry(const char *path, BOOL forGame)
     FsEntry *e = &sFiles[i];
     if (i == sNumFiles) {
         sNumFiles++;
-        snprintf(e->path, sizeof(e->path), "%s", path);
+        snprintf(e->path, sizeof(e->path), "%s", name);
     }
     e->f = f;
     e->size = size;
