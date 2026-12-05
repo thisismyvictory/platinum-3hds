@@ -1141,6 +1141,11 @@ static BOOL ExtendRow(const Eng *e, int bg, int type, BOOL isMain, const LineFor
 
 /* Fills the output image of a layer beside its decoded DS picture. Returns
  * whether that added opaque pixels. */
+u16 gPortWinRow[2][32]; /* v25: 24 pixeles izq + 8 der de dos filas de la ventana (5551) */
+u32 gPortWinRowN;
+u32 gPortEdgeKey[48], gPortEdgeCnt[48]; /* v24: decisiones de borde horizontal */
+u32 gPortExtKey[24], gPortExtCnt[24]; /* v23: decisiones horizontales de ExtendLayer */
+
 static BOOL ExtendLayer(int engine, const Eng *e, int bg, int type, BOOL isMain, const LineFormat *f, u16 *img, int stride, int outW,
     int outH, u16 *tmp)
 {
@@ -1171,7 +1176,39 @@ static BOOL ExtendLayer(int engine, const Eng *e, int bg, int type, BOOL isMain,
         {
             int both = CountOpaqueBoth(ds, ds + W - 1, H, stride, clear);
             for (int side = 0; side < 2; side++) {
-                BOOL background = EdgeIsBackground(CountOpaque(ds + (side ? W - 1 : 0), H, stride, clear), both, H);
+                int edgeOpq = CountOpaque(ds + (side ? W - 1 : 0), H, stride, clear);
+                BOOL background = EdgeIsBackground(edgeOpq, both, H);
+                if (engine == 0 && bg == 1 && side == 0 && background && edgeOpq * 2 < H) {
+                    static const int rows[2] = { 150, 170 };
+                    for (int ri = 0; ri < 2; ri++) {
+                        for (int i = 0; i < 24; i++) {
+                            gPortWinRow[ri][i] = ds[rows[ri] * stride + i];
+                        }
+                        for (int i = 0; i < 8; i++) {
+                            gPortWinRow[ri][24 + i] = ds[rows[ri] * stride + W - 8 + i];
+                        }
+                    }
+                    gPortWinRowN++;
+                }
+                {
+                    int r0 = H, r1 = -1;
+                    for (int vv = 0; vv < H; vv++) {
+                        if (ds[vv * stride + (side ? W - 1 : 0)] != clear) {
+                            r0 = vv < r0 ? vv : r0;
+                            r1 = vv;
+                        }
+                    }
+                    u32 key = (u32)engine | (u32)bg << 1 | (u32)side << 3 | (u32)(background != 0) << 4 | (u32)(scrollX != 0) << 5
+                        | (u32)(edgeOpq >> 3) << 6 | (u32)(both >> 3) << 11 | (u32)(r0 >> 3) << 16 | (u32)(r1 < 0 ? 31 : r1 >> 3) << 21;
+                    int k = 0;
+                    while (k < 48 && gPortEdgeCnt[k] != 0 && gPortEdgeKey[k] != key) {
+                        k++;
+                    }
+                    if (k < 48) {
+                        gPortEdgeKey[k] = key;
+                        gPortEdgeCnt[k]++;
+                    }
+                }
                 if (!background || scrollX) {
                     /* (a scrolling layer was decoded across the whole width) */
                     x.mode[side] = background ? EXT_WRAP : EXT_NONE;
@@ -1191,6 +1228,34 @@ static BOOL ExtendLayer(int engine, const Eng *e, int bg, int type, BOOL isMain,
                     u = side == 0 ? OuterRun(ds, stride, 0, FALSE, 0, W / 2, TRUE) : OuterRun(ds, stride, 0, FALSE, W / 2, W - 1, FALSE);
                     cache->searched[side] = now;
                 }
+                /* A layer accepted only as a band (under half the edge rows filled, like a text window) has no run of
+                 * identical columns far from the edge to widen at: that one is inside the window and moves its
+                 * content out of the picture. Widen the edge column instead. */
+                if (edgeOpq * 2 < H && u >= 0 && (side == 0 ? u > 16 : u < W - 17)) {
+                    u = -1;
+                }
+                /* A band layer (text window) without a run of identical columns on its left: widen where its border ends
+ * (the first column of the plain interior, read on a row above the text) so the border moves out with the margin. */
+                if (side == 0 && edgeOpq * 2 < H && u < 0) {
+                    int first = -1, last = -1;
+                    for (int vv = 0; vv < H; vv++) {
+                        if (ds[vv * stride] != clear) {
+                            first = first < 0 ? vv : first;
+                            last = vv;
+                        }
+                    }
+                    if (first >= 0) {
+                        const u16 *pr = ds + (first + 6 < last ? first + 6 : last) * stride;
+                        u16 inner = pr[23];
+                        int c = 23;
+                        while (c > 0 && pr[c - 1] == inner) {
+                            c--;
+                        }
+                        if (inner != clear && c >= 3 && c <= 40) {
+                            u = c;
+                        }
+                    }
+                }
                 cache->run[side] = (s16)u;
                 if (u >= 0) {
                     x.mode[side] = EXT_STRETCH;
@@ -1209,6 +1274,19 @@ static BOOL ExtendLayer(int engine, const Eng *e, int bg, int type, BOOL isMain,
         }
         u64 e1 = STAGE_TICKS();
         gNtrExtTicks[0] += e1 - e0;
+        {
+            u32 key = (u32)engine | (u32)bg << 1 | (u32)(scrollX != 0) << 3 | (u32)(scrollY != 0) << 4 | (u32)x.mode[0] << 5
+                | (u32)x.mode[1] << 7 | (u32)(decodedL != 0) << 9 | (u32)(decodedR != 0) << 10 | (u32)(cache->valid != 0) << 11
+                | (u32)(e->bghofs[bg] != 0) << 12 | (u32)(x.mode[0] == EXT_STRETCH ? x.s1 : 0) << 16;
+            int k = 0;
+            while (k < 24 && gPortExtCnt[k] != 0 && gPortExtKey[k] != key) {
+                k++;
+            }
+            if (k < 24) {
+                gPortExtKey[k] = key;
+                gPortExtCnt[k]++;
+            }
+        }
         for (int v = r0; v < r1; v++) {
             any |= ExtendRow(e, bg, type, isMain, f, &x, img + (oy + v) * stride, ox, v, tmp, decodedL, decodedR);
         }
