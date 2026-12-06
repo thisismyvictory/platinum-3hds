@@ -18,6 +18,10 @@
  * when built with -DNTR_PROFILE_STAGES. */
 u64 gNtrRenderTicks[2][3]; /* per engine: BG lines, OBJ lines, composition */
 u64 gNtrExtTicks[4]; /* composition: column search, columns, rows, regions and passes */
+/* Diagnostico (frames.txt v16): los tiempos por etapa quedan siempre activos en esta compilacion. */
+#ifndef NTR_PROFILE_STAGES
+#define NTR_PROFILE_STAGES
+#endif
 #ifdef NTR_PROFILE_STAGES
 #define STAGE_TICKS() NtrHost_Ticks()
 #else
@@ -1043,12 +1047,36 @@ static BOOL ColumnsMatch(const u16 *ds, int stride, int a, int b)
  * fromStart, else u1): returns a column inside it, or -1 if there is none. */
 #define MIN_RUN 8
 
+/* eq[i] = column lo + i equals the next one on every row. Read row by row: comparing column by column jumps a whole
+ * row of memory per access and was the cost of the periodic column search. */
+static void ColumnEq(const u16 *ds, int stride, int lo, int hi, u8 *eq)
+{
+    int n = hi - lo;
+    if (n <= 0) {
+        return;
+    }
+    memset(eq, 1, (size_t)n);
+    int alive = n;
+    for (int v = 0; v < H && alive > 0; v++) {
+        const u16 *row = ds + v * stride + lo;
+        alive = 0;
+        for (int i = 0; i < n; i++) {
+            eq[i] &= (u8)(row[i] == row[i + 1]);
+            alive += eq[i];
+        }
+    }
+}
+
 static int OuterRun(const u16 *ds, int stride, int rowLen, BOOL byRows, int u0, int u1, BOOL fromStart)
 {
+    u8 eq[W + 1];
+    if (!byRows) {
+        ColumnEq(ds, stride, u0, u1, eq);
+    }
     int run = 0;
     for (int k = 0; k < u1 - u0; k++) {
         int u = fromStart ? u0 + k : u1 - 1 - k;
-        BOOL same = byRows ? memcmp(ds + u * stride, ds + (u + 1) * stride, (size_t)rowLen * 2) == 0 : ColumnsMatch(ds, stride, u, u + 1);
+        BOOL same = byRows ? memcmp(ds + u * stride, ds + (u + 1) * stride, (size_t)rowLen * 2) == 0 : eq[u - u0] != 0;
         run = same ? run + 1 : 0;
         if (run >= MIN_RUN) {
             return u;
@@ -1061,9 +1089,12 @@ static int OuterRun(const u16 *ds, int stride, int rowLen, BOOL byRows, int u0, 
  * the end) still holds. */
 static BOOL RunHolds(const u16 *ds, int stride, int u, BOOL fromStart)
 {
+    u8 eq[MIN_RUN + 1];
+    int lo = fromStart ? u - (MIN_RUN - 1) : u;
+    ColumnEq(ds, stride, lo, lo + MIN_RUN, eq);
     for (int k = 0; k < MIN_RUN; k++) {
         int a = fromStart ? u - k : u + k;
-        if (!ColumnsMatch(ds, stride, a, a + 1)) {
+        if (!eq[a - lo]) {
             return FALSE;
         }
     }
@@ -1110,6 +1141,11 @@ static BOOL ExtendRow(const Eng *e, int bg, int type, BOOL isMain, const LineFor
 
 /* Fills the output image of a layer beside its decoded DS picture. Returns
  * whether that added opaque pixels. */
+u16 gPortWinRow[2][32]; /* v25: 24 pixeles izq + 8 der de dos filas de la ventana (5551) */
+u32 gPortWinRowN;
+u32 gPortEdgeKey[48], gPortEdgeCnt[48]; /* v24: decisiones de borde horizontal */
+u32 gPortExtKey[24], gPortExtCnt[24]; /* v23: decisiones horizontales de ExtendLayer */
+
 static BOOL ExtendLayer(int engine, const Eng *e, int bg, int type, BOOL isMain, const LineFormat *f, u16 *img, int stride, int outW,
     int outH, u16 *tmp)
 {
@@ -1140,7 +1176,39 @@ static BOOL ExtendLayer(int engine, const Eng *e, int bg, int type, BOOL isMain,
         {
             int both = CountOpaqueBoth(ds, ds + W - 1, H, stride, clear);
             for (int side = 0; side < 2; side++) {
-                BOOL background = EdgeIsBackground(CountOpaque(ds + (side ? W - 1 : 0), H, stride, clear), both, H);
+                int edgeOpq = CountOpaque(ds + (side ? W - 1 : 0), H, stride, clear);
+                BOOL background = EdgeIsBackground(edgeOpq, both, H);
+                if (engine == 0 && bg == 1 && side == 0 && background && edgeOpq * 2 < H) {
+                    static const int rows[2] = { 150, 170 };
+                    for (int ri = 0; ri < 2; ri++) {
+                        for (int i = 0; i < 24; i++) {
+                            gPortWinRow[ri][i] = ds[rows[ri] * stride + i];
+                        }
+                        for (int i = 0; i < 8; i++) {
+                            gPortWinRow[ri][24 + i] = ds[rows[ri] * stride + W - 8 + i];
+                        }
+                    }
+                    gPortWinRowN++;
+                }
+                {
+                    int r0 = H, r1 = -1;
+                    for (int vv = 0; vv < H; vv++) {
+                        if (ds[vv * stride + (side ? W - 1 : 0)] != clear) {
+                            r0 = vv < r0 ? vv : r0;
+                            r1 = vv;
+                        }
+                    }
+                    u32 key = (u32)engine | (u32)bg << 1 | (u32)side << 3 | (u32)(background != 0) << 4 | (u32)(scrollX != 0) << 5
+                        | (u32)(edgeOpq >> 3) << 6 | (u32)(both >> 3) << 11 | (u32)(r0 >> 3) << 16 | (u32)(r1 < 0 ? 31 : r1 >> 3) << 21;
+                    int k = 0;
+                    while (k < 48 && gPortEdgeCnt[k] != 0 && gPortEdgeKey[k] != key) {
+                        k++;
+                    }
+                    if (k < 48) {
+                        gPortEdgeKey[k] = key;
+                        gPortEdgeCnt[k]++;
+                    }
+                }
                 if (!background || scrollX) {
                     /* (a scrolling layer was decoded across the whole width) */
                     x.mode[side] = background ? EXT_WRAP : EXT_NONE;
@@ -1160,6 +1228,34 @@ static BOOL ExtendLayer(int engine, const Eng *e, int bg, int type, BOOL isMain,
                     u = side == 0 ? OuterRun(ds, stride, 0, FALSE, 0, W / 2, TRUE) : OuterRun(ds, stride, 0, FALSE, W / 2, W - 1, FALSE);
                     cache->searched[side] = now;
                 }
+                /* A layer accepted only as a band (under half the edge rows filled, like a text window) has no run of
+                 * identical columns far from the edge to widen at: that one is inside the window and moves its
+                 * content out of the picture. Widen the edge column instead. */
+                if (edgeOpq * 2 < H && u >= 0 && (side == 0 ? u > 16 : u < W - 17)) {
+                    u = -1;
+                }
+                /* A band layer (text window) without a run of identical columns on its left: widen where its border ends
+ * (the first column of the plain interior, read on a row above the text) so the border moves out with the margin. */
+                if (side == 0 && edgeOpq * 2 < H && u < 0) {
+                    int first = -1, last = -1;
+                    for (int vv = 0; vv < H; vv++) {
+                        if (ds[vv * stride] != clear) {
+                            first = first < 0 ? vv : first;
+                            last = vv;
+                        }
+                    }
+                    if (first >= 0) {
+                        const u16 *pr = ds + (first + 6 < last ? first + 6 : last) * stride;
+                        u16 inner = pr[23];
+                        int c = 23;
+                        while (c > 0 && pr[c - 1] == inner) {
+                            c--;
+                        }
+                        if (inner != clear && c >= 3 && c <= 40) {
+                            u = c;
+                        }
+                    }
+                }
                 cache->run[side] = (s16)u;
                 if (u >= 0) {
                     x.mode[side] = EXT_STRETCH;
@@ -1178,6 +1274,19 @@ static BOOL ExtendLayer(int engine, const Eng *e, int bg, int type, BOOL isMain,
         }
         u64 e1 = STAGE_TICKS();
         gNtrExtTicks[0] += e1 - e0;
+        {
+            u32 key = (u32)engine | (u32)bg << 1 | (u32)(scrollX != 0) << 3 | (u32)(scrollY != 0) << 4 | (u32)x.mode[0] << 5
+                | (u32)x.mode[1] << 7 | (u32)(decodedL != 0) << 9 | (u32)(decodedR != 0) << 10 | (u32)(cache->valid != 0) << 11
+                | (u32)(e->bghofs[bg] != 0) << 12 | (u32)(x.mode[0] == EXT_STRETCH ? x.s1 : 0) << 16;
+            int k = 0;
+            while (k < 24 && gPortExtCnt[k] != 0 && gPortExtKey[k] != key) {
+                k++;
+            }
+            if (k < 24) {
+                gPortExtKey[k] = key;
+                gPortExtCnt[k]++;
+            }
+        }
         for (int v = r0; v < r1; v++) {
             any |= ExtendRow(e, bg, type, isMain, f, &x, img + (oy + v) * stride, ox, v, tmp, decodedL, decodedR);
         }
@@ -1216,8 +1325,21 @@ static BOOL ExtendLayer(int engine, const Eng *e, int bg, int type, BOOL isMain,
         x.mode[2] = EdgeIsBackground(CountOpaque(ds, W, 1, clear), both, W) ? EXT_STRETCH : EXT_NONE;
         x.mode[3] = EdgeIsBackground(CountOpaque(ds + (H - 1) * stride, W, 1, clear), both, W) ? EXT_STRETCH : EXT_NONE;
         int v = OuterRun(img + oy * stride, stride, outW, TRUE, 0, H / 2, TRUE);
+        /* A layer with only one edge filled (a text window ending at the bottom edge) is not a background that goes
+         * on past it: when its run is inside the picture, leave that margin empty instead of stretching into it.
+         * Full-screen layers (both edges filled) keep the old behavior. */
+        BOOL topEdgeEmpty = CountOpaque(ds, W, 1, clear) * 4 < W;
+        BOOL bottomEdgeEmpty = CountOpaque(ds + (H - 1) * stride, W, 1, clear) * 4 < W;
+        if (v > MIN_RUN + 1 && bottomEdgeEmpty) {
+            x.mode[2] = EXT_NONE;
+            v = -1;
+        }
         x.t1 = v < 0 ? 0 : v;
         v = OuterRun(img + oy * stride, stride, outW, TRUE, H / 2, H - 1, FALSE);
+        if (v >= 0 && v < H - 1 - MIN_RUN - 2 && topEdgeEmpty) {
+            x.mode[3] = EXT_NONE;
+            v = -1;
+        }
         x.t2 = v < 0 ? H : v + 1;
     }
     if (x.mode[3] == EXT_WRAP) {
@@ -2043,23 +2165,28 @@ typedef struct ComposeState {
      * that did not change is not decoded again. */
     u32 key[4];
     BOOL keyValid[4], reuse[4], lastAny[4];
+    BOOL objSkip; /* sprites identical to last frame: keep the OBJ image */
+    u32 lastObjCodes[NTR_COMPOSE_MAX_PARTS];
 } ComposeState;
 
 static ComposeState sCompose[2];
 
 static u32 HashWords(u32 h, const void *p, u32 bytes)
 {
+    /* Four independent lanes: the multiply latency no longer serializes the loop. */
     const u32 *w = p;
-    for (u32 i = 0; i + 4 <= bytes / 4; i += 4) {
-        h = (h ^ w[i]) * 0x01000193u;
-        h = (h ^ w[i + 1]) * 0x01000193u;
-        h = (h ^ w[i + 2]) * 0x01000193u;
-        h = (h ^ w[i + 3]) * 0x01000193u;
+    u32 n = bytes / 4, i = 0;
+    u32 a = h, b = h ^ 0x9e3779b9u, c = h + 0x7f4a7c15u, d = h ^ 0x85ebca6bu;
+    for (; i + 4 <= n; i += 4) {
+        a = (a ^ w[i]) * 0x01000193u;
+        b = (b ^ w[i + 1]) * 0x01000193u;
+        c = (c ^ w[i + 2]) * 0x01000193u;
+        d = (d ^ w[i + 3]) * 0x01000193u;
     }
-    for (u32 i = bytes / 16 * 4; i < bytes / 4; i++) {
-        h = (h ^ w[i]) * 0x01000193u;
+    for (; i < n; i++) {
+        a = (a ^ w[i]) * 0x01000193u;
     }
-    return h;
+    return ((((a * 0x01000193u) ^ b) * 0x01000193u ^ c) * 0x01000193u) ^ d;
 }
 
 static u32 HashVram(u32 h, const Eng *e, u32 addr, u32 bytes)
@@ -2097,6 +2224,11 @@ static u32 MaxTile(const Eng *e, u32 addr, u32 bytes, BOOL entries16)
     return max;
 }
 
+u64 gPortBeginTk[7]; /* v22: ticks en ComposeBegin: total, snapshot, diag paleta/vofs, trackscroll, findsprites, diag hash obj, layerkey */
+u32 gPortVofs[2][4][8][2]; /* v21: valores de bgvofs vistos (valor, frames) */
+u32 gPortPlttBank[2][16]; /* v20: frames en que cambia cada banco de 16 colores de la paleta BG */
+u32 gPortKeyWhy[2][4][5]; /* v19: primera etapa de la clave que cambia: regs, mapa, tiles, paleta, (vofs) */
+
 static u32 LayerKey(int engine, const Eng *e, int bg, int type, BOOL isMain, int outW, int outH)
 {
     u16 cnt = e->bgcnt[bg];
@@ -2110,6 +2242,7 @@ static u32 LayerKey(int engine, const Eng *e, int bg, int type, BOOL isMain, int
         regs[11] = (u16)e->bgpc[bg - 2] | (u32)(u16)e->bgpd[bg - 2] << 16;
     }
     u32 h = HashWords(0x811c9dc5u, regs, sizeof(regs));
+    u32 c0 = h, c1 = 0;
     u32 scr = ((cnt >> 8) & 0x1f) * 0x800, chr = ((cnt >> 2) & 0xf) * 0x4000;
     if (isMain) {
         scr += ((e->dispcnt >> 27) & 7) * 0x10000;
@@ -2122,6 +2255,7 @@ static u32 LayerKey(int engine, const Eng *e, int bg, int type, BOOL isMain, int
         u32 mapBytes = 0x800u << ((size & 1) + (size >> 1));
         u32 tileBytes = is256 ? 64 : 32;
         h = HashVram(h, e, scr, mapBytes);
+        c1 = h;
         h = HashVram(h, e, chr, (MaxTile(e, scr, mapBytes, TRUE) + 1) * tileBytes);
     } else if (type == BGTYPE_AFFINE) {
         u32 tiles = (u32)(16 << size);
@@ -2135,20 +2269,107 @@ static u32 LayerKey(int engine, const Eng *e, int bg, int type, BOOL isMain, int
         static const u32 bytes[4] = { 128 * 128, 256 * 256, 512 * 256, 512 * 512 };
         h = HashVram(h, e, ((cnt >> 8) & 0x1f) * 0x4000, bytes[size] * ((cnt & 4) ? 2 : 1));
     }
+    u32 c2 = h;
+    if (c1 == 0) {
+        c1 = c2;
+    }
     h = HashWords(h, e->bgPltt, 512);
+    u32 c3 = h;
     if (e->bgExtPltt != NULL && (e->dispcnt & (1u << 30))) {
         int slot = bg < 2 && (cnt & (1 << 13)) ? bg + 2 : bg;
         h = HashWords(h, e->bgExtPltt + slot * 0x2000, 0x2000);
     }
+    {
+        u32 c[4] = { c0, c1, c2, c3 };
+        static u32 prev[2][4][4], prevV[2][4];
+        static BOOL pv[2][4];
+        if (pv[engine][bg]) {
+            for (int i = 0; i < 4; i++) {
+                if (c[i] != prev[engine][bg][i]) {
+                    gPortKeyWhy[engine][bg][i]++;
+                    if (i == 0 && e->bgvofs[bg] != prevV[engine][bg]) {
+                        gPortKeyWhy[engine][bg][4]++;
+                    }
+                    break;
+                }
+            }
+        }
+        memcpy(prev[engine][bg], c, sizeof(c));
+        prevV[engine][bg] = e->bgvofs[bg];
+        pv[engine][bg] = TRUE;
+    }
     return h;
 }
+
+/* Hash de los tiles de OBJ que usan los sprites visibles (mismo direccionamiento que RenderObjLine). */
+static u32 ObjTileHash(const Eng *e, const ObjList *list)
+{
+    BOOL map1D = (e->dispcnt & 0x10) != 0;
+    u32 shift = 5 + ((e->dispcnt >> 20) & 3);
+    u32 h = 0x811c9dc5u;
+    for (int k = 0; k < list->count; k++) {
+        const ObjInfo *n = &list->info[k];
+        u32 tb = n->is256 ? 64 : 32;
+        u32 tw = (u32)(n->w >> 3), th = (u32)(n->h >> 3);
+        u32 len = tw * tb;
+        for (u32 ty = 0; ty < th; ty++) {
+            u32 addr = map1D ? ((u32)n->tile << shift) + ty * len : ((u32)n->tile + ty * 32) * 32;
+            if (e->objVram == NULL || addr + len > e->objVramSize) {
+                continue;
+            }
+            h = HashWords(h, e->objVram + addr, len);
+        }
+    }
+    return h;
+}
+
+/* Diagnostico (frames.txt v18): frames con sprites sin cambios respecto al anterior. */
+u32 gPortObjFrames[2], gPortObjSameOam[2], gPortObjSameAll[2];
+static u32 sPrevOamHash[2], sPrevPlttHash[2], sPrevTileHash[2], sPrevDisp[2], sPrevDim[2];
+static BOOL sObjValid[2];
 
 BOOL Ntr_ComposeBegin(int engine, NtrComposition *c)
 {
     Eng *e = &sEngs[engine];
     ComposeState *cs = &sCompose[engine];
+    u64 bt0 = NtrHost_Ticks();
     Snapshot(&gNtrEngines[engine], e);
+    u64 bs1 = NtrHost_Ticks();
+    gPortBeginTk[1] += bs1 - bt0;
+    BOOL objPrevValid = sObjValid[engine];
+    sObjValid[engine] = FALSE;
+    cs->objSkip = FALSE;
+    for (int vb = 0; vb < 4; vb++) {
+        u32 (*t)[2] = gPortVofs[engine][vb];
+        int k = 0;
+        while (k < 8 && t[k][1] != 0 && t[k][0] != (u32)e->bgvofs[vb]) {
+            k++;
+        }
+        if (k < 8) {
+            t[k][0] = (u32)e->bgvofs[vb];
+            t[k][1]++;
+        }
+    }
+    {
+        static u16 pp[2][256];
+        static BOOL pvp[2];
+        if (e->bgPltt != NULL) {
+            if (pvp[engine]) {
+                for (int b = 0; b < 16; b++) {
+                    if (memcmp(pp[engine] + b * 16, e->bgPltt + b * 16, 32) != 0) {
+                        gPortPlttBank[engine][b]++;
+                    }
+                }
+            }
+            memcpy(pp[engine], e->bgPltt, 512);
+            pvp[engine] = TRUE;
+        }
+    }
+    u64 bt1 = NtrHost_Ticks();
     TrackScroll(engine, e);
+    u64 bt2 = NtrHost_Ticks();
+    gPortBeginTk[2] += bt1 - bs1;
+    gPortBeginTk[3] += bt2 - bt1;
     BOOL isMain = engine == 0;
     int outW, outH;
     Ntr_EngineScreenSize(engine, &outW, &outH);
@@ -2177,7 +2398,9 @@ BOOL Ntr_ComposeBegin(int engine, NtrComposition *c)
     Scratch *sc = &sScratch[engine];
     BOOL semiSprites = FALSE;
     if (cs->objOn) {
+        u64 bf0 = NtrHost_Ticks();
         FindSprites(e, &sc->objList);
+        gPortBeginTk[4] += NtrHost_Ticks() - bf0;
         for (int k = 0; k < sc->objList.count; k++) {
             semiSprites |= ((e->oam[sc->objList.index[k] * 8 + 1] >> 2) & 3) == 1;
         }
@@ -2189,10 +2412,35 @@ BOOL Ntr_ComposeBegin(int engine, NtrComposition *c)
         return FALSE;
     }
     BuildLineFormat(e, &sc->fmt, TRUE);
+    if (cs->objOn) {
+        u64 bh0 = NtrHost_Ticks();
+        u32 ho = HashWords(0x811c9dc5u, e->oam, 1024);
+        u32 hp = HashWords(0x811c9dc5u, e->objPltt, 512);
+        u32 ht = ObjTileHash(e, &sc->objList);
+        gPortObjFrames[engine]++;
+        gPortObjSameOam[engine] += sPrevOamHash[engine] == ho;
+        BOOL sameAll = sPrevOamHash[engine] == ho && sPrevPlttHash[engine] == hp && sPrevTileHash[engine] == ht;
+        u32 disp = e->dispcnt & 0xfff00010u, dim = (u32)outW << 16 | (u32)outH;
+        sameAll = sameAll && objPrevValid && sPrevDisp[engine] == disp && sPrevDim[engine] == dim;
+        gPortObjSameAll[engine] += sameAll;
+        cs->objSkip = sameAll && !cs->objWin && !(e->dispcnt & (1u << 31));
+        sPrevDisp[engine] = disp;
+        sPrevDim[engine] = dim;
+        sObjValid[engine] = TRUE;
+        gPortBeginTk[5] += NtrHost_Ticks() - bh0;
+        sPrevOamHash[engine] = ho;
+        sPrevPlttHash[engine] = hp;
+        sPrevTileHash[engine] = ht;
+    }
     memset(cs->any, 0, sizeof(cs->any));
     memset(cs->objCodes, 0, sizeof(cs->objCodes));
     memset(cs->objRow0, 0, sizeof(cs->objRow0));
     memset(cs->objRow1, 0, sizeof(cs->objRow1));
+    if (cs->objSkip) {
+        for (int p = 0; p < NTR_COMPOSE_MAX_PARTS; p++) {
+            cs->objCodes[p] = cs->lastObjCodes[p];
+        }
+    }
 
     /* Layers whose image is the same as last frame's are kept. */
     c->changedBg = 0;
@@ -2202,7 +2450,9 @@ BOOL Ntr_ComposeBegin(int engine, NtrComposition *c)
         if (type != BGTYPE_TEXT && type != BGTYPE_AFFINE && type != BGTYPE_EXTENDED) {
             continue;
         }
+        u64 bk0 = NtrHost_Ticks();
         u32 key = LayerKey(engine, e, bg, type, isMain, outW, outH);
+        gPortBeginTk[6] += NtrHost_Ticks() - bk0;
 #ifdef NTR_DEBUG_HOOKS
         static int noReuse = -1;
         if (noReuse < 0) {
@@ -2233,6 +2483,7 @@ BOOL Ntr_ComposeBegin(int engine, NtrComposition *c)
         }
     }
 #endif
+    gPortBeginTk[0] += NtrHost_Ticks() - bt0;
     return TRUE;
 }
 
@@ -2263,7 +2514,7 @@ void Ntr_ComposeLines(int engine, const NtrLayerImages *img, int part, int numPa
     /* Sprites, on every output row. */
     u64 t1 = STAGE_TICKS();
     int written0 = NTR_MAX_SCREEN_H, written1 = 0;
-    if (cs->objOn) {
+    if (cs->objOn && !cs->objSkip) {
         objLine->ofs = ox;
         objLine->xMin = -ox;
         objLine->xMax = outW - ox;
@@ -2323,9 +2574,12 @@ void Ntr_ComposeLines(int engine, const NtrLayerImages *img, int part, int numPa
             memset(img->objWin + y * img->stride, 0, (size_t)outW * 2);
         }
     }
-    cs->objCodes[part] = objCodes;
-    cs->objRow0[part] = (s16)written0;
-    cs->objRow1[part] = (s16)written1;
+    if (!cs->objSkip) {
+        cs->objCodes[part] = objCodes;
+        cs->lastObjCodes[part] = objCodes;
+        cs->objRow0[part] = (s16)written0;
+        cs->objRow1[part] = (s16)written1;
+    }
     u64 t2 = STAGE_TICKS();
     gNtrRenderTicks[engine][0] += t1 - t0;
     gNtrRenderTicks[engine][1] += t2 - t1;

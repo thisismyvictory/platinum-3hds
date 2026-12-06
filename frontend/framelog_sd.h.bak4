@@ -1,0 +1,217 @@
+/* framelog_sd.h (v12) - registro compacto en sdmc:/3ds/pokeplat/frames.txt
+ *
+ * Se incluye desde frontend/main_3ds.c justo despues de la definicion de gPortFrameLog. Tiempos en ms.
+ * Antes (v11) escribia una fila de CSV por cada frame lento: miles de lineas. Ahora acumula en memoria y
+ * escribe, en cada pulsacion de SELECT+R (flanco de subida), un bloque pequeno (~1-2 KB):
+ *  - "# resumen": totales acumulados desde el arranque (como antes: los tramos salen por diferencia).
+ *  - "# tramo": desde la pulsacion anterior: frames, histograma del tiempo de frame (ms:cuenta; 16-17 ms es
+ *    60 fps, 33 = un vblank perdido), histograma de busy, media de las columnas de los frames pesados
+ *    (busy > 25 ms) y los picos (busy > 50 ms) uno por linea, con su causa (fs, compose, raster, texturas).
+ *  - Con -DSDLOG_ROWS ademas vuelve la fila CSV por frame >25 ms (como la v11). */
+#ifndef FRAMELOG_SD_H
+#define FRAMELOG_SD_H
+
+#include <stdio.h>
+#include <string.h>
+#include "ntr_gecnt.h"
+
+#ifndef SDLOG_PATH
+#define SDLOG_PATH "sdmc:/3ds/pokeplat/frames.txt"
+#endif
+#define SDLOG_THRESH 2500 /* unidades de 10 us: 25 ms de busy */
+#define SDLOG_SPIKE 5000 /* 50 ms */
+#define SDLOG_HIST 100 /* cubos de 1 ms (el ultimo suma todo lo que pase) */
+#define SDLOG_SPIKEBUF 4096
+
+extern u64 gNtrSpuTicks;
+extern u64 gPortWaitAheadTk, gPortWaitBehindTk, gPortDrawUs, gPortProcUs;
+extern u32 gPortAheadFrames;
+static uint32_t sGcLast[GC_N];
+static u64 sSpuLast, sSpuTotal;
+static u32 sFramesSeen, sOver25, sOver34, sOver50;
+static u64 sSumFrame, sSumBusy, sSumGeo, sSumRaster; /* unidades de 10 us */
+static int sPrevHold, sSdLogStarted;
+
+/* Del tramo (desde la pulsacion anterior). */
+static u32 sSegFrames, sHistFrame[SDLOG_HIST], sHistBusy[SDLOG_HIST];
+static u32 sHeavyN;
+enum { HV_BUSY, HV_GAME, HV_RENDER, HV_FLUSH, HV_GEO, HV_RASTER, HV_FS, HV_COMPOSE, HV_DRAW2D, HV_PRESENT, HV_VERTS, HV_POLYIN, HV_POLYOUT, HV_LIGHTS, HV_N };
+static u64 sHeavy[HV_N]; /* sumas: tiempos en unidades de 10 us, el resto en cuentas */
+static char sSpikeBuf[SDLOG_SPIKEBUF];
+static u32 sSpikeLen, sSpikeCount;
+#ifdef SDLOG_ROWS
+static char sRowBuf[65536];
+static u32 sRowLen;
+#endif
+
+static void SdLogHist(char *dst, size_t room, const u32 *h)
+{
+    size_t n = 0;
+    dst[0] = 0;
+    for (int k = 0; k < SDLOG_HIST; k++) {
+        if (h[k] != 0 && n + 16 < room) {
+            n += (size_t)snprintf(dst + n, room - n, " %d:%lu", k, (unsigned long)h[k]);
+        }
+    }
+}
+
+static void SdLogFlush(int summary)
+{
+    FILE *f = fopen(SDLOG_PATH, "ab");
+    if (f == NULL) {
+        return;
+    }
+    if (!sSdLogStarted) {
+        const char *h = "# frames.txt v12: '# resumen' = totales desde el arranque; '# tramo' = desde la pulsacion anterior.\n"
+                        "# tiempos en ms; hist_* = ms:cuenta; pesados = frames con busy > 25 ms (medias por frame).\n";
+        fwrite(h, 1, strlen(h), f);
+        sSdLogStarted = 1;
+    }
+    char line[1200];
+    int l;
+    if (summary) {
+        l = snprintf(line, sizeof(line), "# resumen: frames=%lu busy>25ms=%lu busy>34ms=%lu busy>50ms=%lu spu_ms=%lu frame_ms=%lu busy_ms=%lu geo_ms=%lu raster_ms=%lu wait_ahead_ms=%lu wait_behind_ms=%lu ahead_frames=%lu draw_ms=%lu proc_ms=%lu\n",
+            (unsigned long)sFramesSeen, (unsigned long)sOver25, (unsigned long)sOver34, (unsigned long)sOver50,
+            (unsigned long)(sSpuTotal / 100), (unsigned long)(sSumFrame / 100), (unsigned long)(sSumBusy / 100),
+            (unsigned long)(sSumGeo / 100), (unsigned long)(sSumRaster / 100),
+            (unsigned long)(gPortWaitAheadTk * 1000ull / SYSCLOCK_ARM11), (unsigned long)(gPortWaitBehindTk * 1000ull / SYSCLOCK_ARM11),
+            (unsigned long)gPortAheadFrames, (unsigned long)(gPortDrawUs / 1000), (unsigned long)(gPortProcUs / 1000));
+        if (l > 0 && l < (int)sizeof(line)) {
+            fwrite(line, 1, (size_t)l, f);
+        }
+        l = snprintf(line, sizeof(line), "# tramo: frames=%lu\n", (unsigned long)sSegFrames);
+        fwrite(line, 1, (size_t)l, f);
+        char hist[SDLOG_HIST * 12];
+        SdLogHist(hist, sizeof(hist), sHistFrame);
+        fputs("# hist_frame_ms:", f);
+        fputs(hist, f);
+        fputs("\n", f);
+        SdLogHist(hist, sizeof(hist), sHistBusy);
+        fputs("# hist_busy_ms:", f);
+        fputs(hist, f);
+        fputs("\n", f);
+        if (sHeavyN > 0) {
+            double n = (double)sHeavyN;
+            #define HVT(k) ((double)sHeavy[k] / 100.0 / n)
+            #define HVC(k) ((double)sHeavy[k] / n)
+            l = snprintf(line, sizeof(line),
+                "# pesados: n=%lu busy=%.2f game=%.2f render=%.2f flush=%.2f geo=%.2f raster=%.2f fs=%.2f compose=%.2f draw2d=%.2f present=%.2f verts=%.0f poly_in=%.0f poly_out=%.0f lights=%.0f\n",
+                (unsigned long)sHeavyN, HVT(HV_BUSY), HVT(HV_GAME), HVT(HV_RENDER), HVT(HV_FLUSH), HVT(HV_GEO), HVT(HV_RASTER),
+                HVT(HV_FS), HVT(HV_COMPOSE), HVT(HV_DRAW2D), HVT(HV_PRESENT), HVC(HV_VERTS), HVC(HV_POLYIN), HVC(HV_POLYOUT), HVC(HV_LIGHTS));
+            #undef HVT
+            #undef HVC
+        } else {
+            l = snprintf(line, sizeof(line), "# pesados: n=0\n");
+        }
+        fwrite(line, 1, (size_t)l, f);
+        l = snprintf(line, sizeof(line), "# picos(busy>50ms): n=%lu (filas: frame_no frame busy game geo raster fs compose draw2d tex_decodes ktexels)\n", (unsigned long)sSpikeCount);
+        fwrite(line, 1, (size_t)l, f);
+        if (sSpikeLen > 0) {
+            fwrite(sSpikeBuf, 1, sSpikeLen, f);
+        }
+    }
+#ifdef SDLOG_ROWS
+    if (sRowLen > 0) {
+        fwrite(sRowBuf, 1, sRowLen, f);
+        sRowLen = 0;
+    }
+#endif
+    fclose(f);
+    /* Un tramo nuevo. */
+    sSegFrames = 0;
+    sHeavyN = 0;
+    sSpikeLen = 0;
+    sSpikeCount = 0;
+    memset(sHistFrame, 0, sizeof(sHistFrame));
+    memset(sHistBusy, 0, sizeof(sHistBusy));
+    memset(sHeavy, 0, sizeof(sHeavy));
+}
+
+static u32 SdLogBucket(u32 v10us)
+{
+    u32 ms = v10us / 100;
+    return ms >= SDLOG_HIST ? SDLOG_HIST - 1 : ms;
+}
+
+static void SdLogAdd(u32 i)
+{
+    u32 n = gPortFrameLog.count;
+    unsigned long gc[GC_N];
+    for (int k = 0; k < GC_N; k++) {
+        gc[k] = (unsigned long)(gNtrGeCnt[k] - sGcLast[k]);
+        sGcLast[k] = gNtrGeCnt[k];
+    }
+    u64 spuNow = gNtrSpuTicks;
+    u32 spu = (u32)((spuNow - sSpuLast) * 100000ull / SYSCLOCK_ARM11); /* en unidades de 10 us */
+    sSpuLast = spuNow;
+    sSpuTotal += spu;
+    sFramesSeen++;
+    sSegFrames++;
+    u32 busy = gPortFrameLog.busy[i];
+    sSumFrame += gPortFrameLog.frame[i];
+    sSumBusy += busy;
+    sSumGeo += gPortFrameLog.geo[i];
+    sSumRaster += gPortFrameLog.raster[i];
+    sHistFrame[SdLogBucket(gPortFrameLog.frame[i])]++;
+    sHistBusy[SdLogBucket(busy)]++;
+    if (busy > 2500) {
+        sOver25++;
+    }
+    if (busy > 3400) {
+        sOver34++;
+    }
+    if (busy > 5000) {
+        sOver50++;
+    }
+    if (busy > SDLOG_THRESH) {
+        sHeavyN++;
+        sHeavy[HV_BUSY] += busy;
+        sHeavy[HV_GAME] += gPortFrameLog.game[i];
+        sHeavy[HV_RENDER] += gPortFrameLog.render[i];
+        sHeavy[HV_FLUSH] += gPortFrameLog.flush[i];
+        sHeavy[HV_GEO] += gPortFrameLog.geo[i];
+        sHeavy[HV_RASTER] += gPortFrameLog.raster[i];
+        sHeavy[HV_FS] += gPortFrameLog.fs[i];
+        sHeavy[HV_COMPOSE] += gPortFrameLog.compose[i];
+        sHeavy[HV_DRAW2D] += gPortFrameLog.draw2d[i];
+        sHeavy[HV_PRESENT] += gPortFrameLog.present[i];
+        sHeavy[HV_VERTS] += gc[GC_VERTS];
+        sHeavy[HV_POLYIN] += gc[GC_POLY_IN];
+        sHeavy[HV_POLYOUT] += gc[GC_POLY_OUT];
+        sHeavy[HV_LIGHTS] += gc[GC_LIGHTS];
+    }
+    if (busy > SDLOG_SPIKE) {
+        sSpikeCount++;
+        if (sSpikeLen + 160 < SDLOG_SPIKEBUF) {
+            int len = snprintf(sSpikeBuf + sSpikeLen, SDLOG_SPIKEBUF - sSpikeLen,
+                "%lu %u.%02u %u.%02u %u.%02u %u.%02u %u.%02u %u.%02u %u.%02u %u.%02u %u %u\n", (unsigned long)n,
+                (unsigned)(gPortFrameLog.frame[i] / 100), (unsigned)(gPortFrameLog.frame[i] % 100), (unsigned)(busy / 100), (unsigned)(busy % 100),
+                (unsigned)(gPortFrameLog.game[i] / 100), (unsigned)(gPortFrameLog.game[i] % 100),
+                (unsigned)(gPortFrameLog.geo[i] / 100), (unsigned)(gPortFrameLog.geo[i] % 100),
+                (unsigned)(gPortFrameLog.raster[i] / 100), (unsigned)(gPortFrameLog.raster[i] % 100),
+                (unsigned)(gPortFrameLog.fs[i] / 100), (unsigned)(gPortFrameLog.fs[i] % 100),
+                (unsigned)(gPortFrameLog.compose[i] / 100), (unsigned)(gPortFrameLog.compose[i] % 100),
+                (unsigned)(gPortFrameLog.draw2d[i] / 100), (unsigned)(gPortFrameLog.draw2d[i] % 100),
+                (unsigned)gPortFrameLog.tex[0][i], (unsigned)gPortFrameLog.tex[1][i]);
+            if (len > 0 && (u32)len < SDLOG_SPIKEBUF - sSpikeLen) {
+                sSpikeLen += (u32)len;
+            }
+        }
+    }
+#ifdef SDLOG_ROWS
+    if (busy > SDLOG_THRESH && sRowLen + 700 < sizeof(sRowBuf)) {
+        int len = snprintf(sRowBuf + sRowLen, sizeof(sRowBuf) - sRowLen, "row %lu busy=%u geo=%u raster=%u verts=%lu poly_in=%lu poly_out=%lu spu=%u\n",
+            (unsigned long)n, (unsigned)busy, (unsigned)gPortFrameLog.geo[i], (unsigned)gPortFrameLog.raster[i], gc[GC_VERTS], gc[GC_POLY_IN], gc[GC_POLY_OUT], (unsigned)spu);
+        if (len > 0) {
+            sRowLen += (u32)len;
+        }
+    }
+#endif
+    int hold = (hidKeysHeld() & (KEY_SELECT | KEY_R)) == (KEY_SELECT | KEY_R);
+    if (hold && !sPrevHold) {
+        SdLogFlush(1);
+    }
+    sPrevHold = hold;
+}
+
+#endif /* FRAMELOG_SD_H */

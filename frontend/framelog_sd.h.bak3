@@ -1,0 +1,146 @@
+/* framelog_sd.h (v11) - registra los frames lentos en sdmc:/3ds/pokeplat/frames.csv
+ *
+ * Se incluye desde frontend/main_3ds.c justo despues de la definicion de
+ * gPortFrameLog. Tiempos en ms. frame = frame completo (con espera),
+ * busy = tiempo ocupado (sin espera).
+ *  - Solo registra frames con busy > 34 ms (los que bajan de 30 fps).
+ *  - Vuelca al llenarse el buffer o al mantener SELECT+R (hazlo antes de salir).
+ *    La escritura a la SD en Old 3DS cuesta ~40 ms por KB.
+ *  - v4: anade 16 contadores del motor de geometria (ntr_gecnt.h), por frame:
+ *    feeds, feedw, lists, hashw, scans, scanw, culled, nocull, chk_skip,
+ *    chk_draw, verts, poly_in, poly_out, lights, mtxmul, cmds.
+ *  - v5: anade spu (ms): tiempo de mezcla de audio (gNtrSpuTicks) dentro del frame.
+ *  - v6: al PRESIONAR SELECT+R siempre escribe una linea "# resumen" (aunque no haya
+ *    frames lentos), para saber que el log funciona: frames vistos, cuantos pasaron de
+ *    25/34/50 ms de busy y ms de audio acumulados.
+ *  - v7: anade 8 contadores del mezclador de audio (spu_*), antes de la columna spu.
+ *  - v8: anade 8 tiempos de geometria t_* en ticks (/268112 = ms), antes de spu.
+ *  - v9: el "# resumen" incluye sumas de TODOS los frames (frame_ms, busy_ms, geo_ms,
+ *    raster_ms) para calcular fps y tiempos medios reales: fps = frames / (frame_ms / 1000).
+ *  - v10: el resumen anade la espera de BeginFrame (main_3ds.c): wait_ahead_ms (frames adelantados,
+ *    esperan al VBlank), wait_behind_ms (atrasados, esperan a la GPU), ahead_frames, draw_ms (tiempo de
+ *    dibujo de la GPU) y proc_ms (proceso de citro3d). Requiere el main_3ds.c que los define.
+ *  - v11: columnas de perfil nuevas (t_exec ... n_begin), antes de spu; solo valen algo con -DNTR_GE_PROFILE. */
+#ifndef FRAMELOG_SD_H
+#define FRAMELOG_SD_H
+
+#include <stdio.h>
+#include <string.h>
+#include "ntr_gecnt.h"
+
+#ifndef SDLOG_PATH
+#define SDLOG_PATH "sdmc:/3ds/pokeplat/frames.csv"
+#endif
+#define SDLOG_THRESH 2500 /* unidades de 10 us: 25 ms de busy */
+#define SDLOG_BUFSZ 65536
+#define SDLOG_FULL 60000
+
+static char sSdLogBuf[SDLOG_BUFSZ];
+static u32 sSdLogLen;
+static int sSdLogStarted;
+static uint32_t sGcLast[GC_N];
+extern u64 gNtrSpuTicks;
+extern u64 gPortWaitAheadTk, gPortWaitBehindTk, gPortDrawUs, gPortProcUs;
+extern u32 gPortAheadFrames;
+static u64 sSpuLast, sSpuTotal;
+static u32 sFramesSeen, sOver25, sOver34, sOver50;
+static u64 sSumFrame, sSumBusy, sSumGeo, sSumRaster; /* unidades de 10 us */
+static int sPrevHold;
+
+static void SdLogFlush(int summary)
+{
+    if (sSdLogLen == 0 && !summary) {
+        return;
+    }
+    FILE *f = fopen(SDLOG_PATH, "ab");
+    if (f) {
+        if (!sSdLogStarted) {
+            const char *h = "# ms; desde tex_*: contadores por frame\n"
+                            "frame_no,frame,busy,game,render,flush,geo,raster,fs,lz,compose,draw2d,present,tex_decodes,tex_ktexels,tex_hashes,"
+                            "feeds,feedw,lists,hashw,scans,scanw,culled,nocull,chk_skip,chk_draw,verts,poly_in,poly_out,lights,mtxmul,cmds,"
+                            "spu_samp,spu_chsamp,spu_adv8,spu_adv16,spu_advad,spu_advpsg,spu_batch,spu_cap,"
+                            "t_hash,t_cull,t_replay,t_draw,t_dec,t_vert,t_poly,t_light,"
+                            "t_exec,t_tcoord,t_rsort,t_radd,t_revict,n_texc,n_color,n_mtx,n_state,n_begin,d_clip,d_deg,d_cull,d_far,d_nclip,spu\n";
+            fwrite(h, 1, strlen(h), f);
+            sSdLogStarted = 1;
+        }
+        if (sSdLogLen > 0) {
+            fwrite(sSdLogBuf, 1, sSdLogLen, f);
+        }
+        if (summary) {
+            char sm[420];
+            int l = snprintf(sm, sizeof(sm), "# resumen: frames=%lu busy>25ms=%lu busy>34ms=%lu busy>50ms=%lu spu_ms=%lu frame_ms=%lu busy_ms=%lu geo_ms=%lu raster_ms=%lu wait_ahead_ms=%lu wait_behind_ms=%lu ahead_frames=%lu draw_ms=%lu proc_ms=%lu\n",
+                (unsigned long)sFramesSeen, (unsigned long)sOver25, (unsigned long)sOver34, (unsigned long)sOver50,
+                (unsigned long)(sSpuTotal / 100), (unsigned long)(sSumFrame / 100), (unsigned long)(sSumBusy / 100),
+                (unsigned long)(sSumGeo / 100), (unsigned long)(sSumRaster / 100),
+                (unsigned long)(gPortWaitAheadTk * 1000ull / SYSCLOCK_ARM11), (unsigned long)(gPortWaitBehindTk * 1000ull / SYSCLOCK_ARM11),
+                (unsigned long)gPortAheadFrames, (unsigned long)(gPortDrawUs / 1000), (unsigned long)(gPortProcUs / 1000));
+            if (l > 0 && l < (int)sizeof(sm)) {
+                fwrite(sm, 1, (size_t)l, f);
+            }
+        }
+        fclose(f);
+    }
+    sSdLogLen = 0;
+}
+
+#define SDMS(a) (unsigned)(gPortFrameLog.a[i] / 100), (unsigned)(gPortFrameLog.a[i] % 100)
+
+static void SdLogAdd(u32 i)
+{
+    u32 n = gPortFrameLog.count;
+    unsigned long gc[GC_N];
+    for (int k = 0; k < GC_N; k++) {
+        gc[k] = (unsigned long)(gNtrGeCnt[k] - sGcLast[k]);
+        sGcLast[k] = gNtrGeCnt[k];
+    }
+    u64 spuNow = gNtrSpuTicks;
+    u32 spu = (u32)((spuNow - sSpuLast) * 100000ull / SYSCLOCK_ARM11); /* en unidades de 10 us */
+    sSpuLast = spuNow;
+    sSpuTotal += spu;
+    sFramesSeen++;
+    sSumFrame += gPortFrameLog.frame[i];
+    sSumBusy += gPortFrameLog.busy[i];
+    sSumGeo += gPortFrameLog.geo[i];
+    sSumRaster += gPortFrameLog.raster[i];
+    if (gPortFrameLog.busy[i] > 2500) {
+        sOver25++;
+    }
+    if (gPortFrameLog.busy[i] > 3400) {
+        sOver34++;
+    }
+    if (gPortFrameLog.busy[i] > 5000) {
+        sOver50++;
+    }
+    if (gPortFrameLog.busy[i] > SDLOG_THRESH) {
+        char *dst = sSdLogBuf + sSdLogLen;
+        size_t room = sizeof(sSdLogBuf) - sSdLogLen;
+        int len = snprintf(dst, room,
+            "%lu,%u.%02u,%u.%02u,%u.%02u,%u.%02u,%u.%02u,%u.%02u,%u.%02u,%u.%02u,%u.%02u,%u.%02u,%u.%02u,%u.%02u,%u,%u,%u",
+            (unsigned long)n,
+            SDMS(frame), SDMS(busy), SDMS(game), SDMS(render), SDMS(flush), SDMS(geo), SDMS(raster),
+            SDMS(fs), SDMS(lz), SDMS(compose), SDMS(draw2d), SDMS(present),
+            (unsigned)gPortFrameLog.tex[0][i], (unsigned)gPortFrameLog.tex[1][i], (unsigned)gPortFrameLog.tex[2][i]);
+        for (int k = 0; k < GC_N && len > 0 && (size_t)len < room; k++) {
+            int m = snprintf(dst + len, room - (size_t)len, ",%lu", gc[k]);
+            len = (m < 0 || (size_t)m >= room - (size_t)len) ? -1 : len + m;
+        }
+        if (len > 0 && (size_t)len < room) {
+            int m = snprintf(dst + len, room - (size_t)len, ",%u.%02u", spu / 100, spu % 100);
+            len = (m < 0 || (size_t)m >= room - (size_t)len) ? -1 : len + m;
+        }
+        if (len > 0 && (size_t)len + 1 < room) {
+            dst[len++] = '\n';
+            sSdLogLen += (u32)len;
+        }
+    }
+    int hold = (hidKeysHeld() & (KEY_SELECT | KEY_R)) == (KEY_SELECT | KEY_R);
+    if (hold && !sPrevHold) {
+        SdLogFlush(1);
+    } else if (sSdLogLen > SDLOG_FULL) {
+        SdLogFlush(0);
+    }
+    sPrevHold = hold;
+}
+
+#endif /* FRAMELOG_SD_H */

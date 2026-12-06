@@ -37,6 +37,12 @@ static const char *const sPrefetchList[] = {
     "itemtool/itemdata/item_icon.narc", /* 390 KB, 3.4 MB in all */
     "battle/graphic/pl_batt_obj.narc", /* 165 KB, 3.6 MB in all */
     "graphic/trainer_case.narc", /* 235 KB, 3.8 MB in all */
+    /* Archivos grandes del overworld, movidos aqui: en la Old 3DS el presupuesto de la cache (<= 12 MB) se
+     * acaba antes del final de la lista y estos nunca se precargaban (los "MB in all" de abajo ya no valen). */
+    "fielddata/build_model/build_model.narc", /* 2202 KB, 47.5 MB in all */
+    "fielddata/areadata/area_map_tex/map_tex_set.narc", /* 1828 KB, 49.3 MB in all */
+    "fielddata/areadata/area_build_model/areabm_texset.narc", /* 1579 KB, 50.8 MB in all */
+    "data/mmodel/mmodel.narc", /* 1431 KB, 52.2 MB in all */
     "data/btower_canm.resdat", /* 0 KB, 3.8 MB in all */
     "data/btower_cell.resdat", /* 0 KB, 3.8 MB in all */
     "data/btower_chr.resdat", /* 0 KB, 3.8 MB in all */
@@ -224,10 +230,6 @@ static const char *const sPrefetchList[] = {
     "fielddata/land_data/land_data.narc", /* 15747 KB, 33.6 MB in all */
     "data/sound/pl_sound_data.sdat", /* 7760 KB, 41.2 MB in all */
     "msgdata/pl_msg.narc", /* 4249 KB, 45.3 MB in all */
-    "fielddata/build_model/build_model.narc", /* 2202 KB, 47.5 MB in all */
-    "fielddata/areadata/area_map_tex/map_tex_set.narc", /* 1828 KB, 49.3 MB in all */
-    "fielddata/areadata/area_build_model/areabm_texset.narc", /* 1579 KB, 50.8 MB in all */
-    "data/mmodel/mmodel.narc", /* 1431 KB, 52.2 MB in all */
     "demo/title/op_demo.narc", /* 1227 KB, 53.4 MB in all */
     "poketool/trgra/trfgra.narc", /* 1493 KB, 54.9 MB in all */
     "graphic/ending.narc", /* 1811 KB, 56.6 MB in all */

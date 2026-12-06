@@ -35,7 +35,14 @@ typedef struct NtrG3PolyList {
     NtrG3Vertex verts[NTR_G3_MAX_VERTS];
 } NtrG3PolyList;
 
-extern NtrG3PolyList gNtrG3Polys;
+/* Dos listas de poligonos que se alternan en cada SWAP_BUFFERS: mientras gpu3d_3ds.c convierte una
+ * (en otro hilo), la geometria llena la otra. gNtrG3Polys es siempre la que se esta llenando. */
+extern NtrG3PolyList gNtrG3PolyBuf[2];
+extern NtrG3PolyList *gNtrG3Cur;
+#define gNtrG3Polys (*gNtrG3Cur)
+/* Se llama con la lista que va a pasar a ser la actual: espera a que nadie la use. */
+extern void (*gNtrListFreeHook)(const NtrG3PolyList *list);
+void NtrG3_FlipLists(void);
 
 /* Where a vertex lands on the 3D output (outW x outH, the DS 256x192 in the
  * middle): x from the left and y from the bottom, in pixels. Clip x/y were

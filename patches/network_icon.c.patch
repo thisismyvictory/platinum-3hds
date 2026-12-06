@@ -1,0 +1,14 @@
+--- a/network_icon.c
++++ b/network_icon.c
+@@ -263,7 +263,10 @@
+ 
+ static void InitGlobalNetworkIcon(int x, int y, BOOL isWifi, enum NNS_G2D_VRAM_TYPE vramType)
+ {
+-    if (!WirelessDriver_Initialized()) {
++    /* Solo con un enlace de verdad: en el DS el driver inalambrico solo esta activo en enlace. En el port el menu de
++     * continuar lo deja activo (CommManager_EndSearchParty no termina). CommSys_IsPlayerConnected ya tolera que no
++     * haya sistema de comunicacion. */
++    if (!WirelessDriver_Initialized() || !(CommSys_ConnectedCount() > 1 || CommManager_IsConnectedToWifi())) {
+         return;
+     }
+ 

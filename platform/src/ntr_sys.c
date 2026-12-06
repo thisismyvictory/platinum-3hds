@@ -196,11 +196,14 @@ void NtrFS_SetRoot(const char *root)
     snprintf(sRoot, sizeof(sRoot), "%s", root);
 }
 
+/* Size of the read requests: NTR_FILE_PIECE (what Azahar likes), bigger on a real 3DS (see NtrFS_Probe). */
+static size_t sReadPiece = NTR_FILE_PIECE;
+
 size_t Ntr_ReadPieces(void *dst, size_t len, FILE *f)
 {
     size_t done = 0;
     while (done < len) {
-        size_t n = len - done < NTR_FILE_PIECE ? len - done : NTR_FILE_PIECE;
+        size_t n = len - done < sReadPiece ? len - done : sReadPiece;
         size_t got = fread((u8 *)dst + done, 1, n, f);
         done += got;
         if (got != n) {
@@ -246,8 +249,48 @@ void FS_InitFile(FSFile *file)
  * frame (it completes at the next frame). Reads of FS_DIRECT_MIN and more go
  * straight to the destination, as one request (about 10MB/s). */
 #define FS_BLOCK_SIZE 0x4000 /* small, so scattered reads leave little of a block unused */
-#define FS_PIECE_SIZE 0x2000
+static u32 sPieceSize = 0x2000;
+#define FS_PIECE_SIZE sPieceSize
 #define FS_DIRECT_MIN 0x18000
+
+/* On a real 3DS every read request costs about 8 ms whatever its size up to 16 KB, and a 512 KB one goes at 10 MB/s; in
+ * the Azahar emulator requests of up to 8 KB take about 1 ms and bigger ones a frame. Time a 4 KB read to tell them
+ * apart, and on hardware read in big pieces (measured on a 3DS: 512 KB read at once and as 64 reads of 8 KB give the
+ * same bytes). */
+u32 gNtrFsPieceKB = 8, gNtrFsReadKB = 8, gNtrFsProbeUs;
+
+void NtrFS_Probe(void)
+{
+    static u8 buf[4096];
+    char full[512];
+    snprintf(full, sizeof(full), "%s/itemtool/itemdata/pl_item_data.narc", sRoot);
+    FILE *f = fopen(full, "rb");
+    if (f == NULL) {
+        return;
+    }
+    setvbuf(f, NULL, _IONBF, 0);
+    u64 best = ~0ull;
+    for (int i = 0; i < 3; i++) {
+        fseek(f, i * 4096, SEEK_SET);
+        u64 t0 = NtrHost_Ticks();
+        size_t got = fread(buf, 1, sizeof(buf), f);
+        u64 dt = NtrHost_Ticks() - t0;
+        if (got == sizeof(buf) && dt < best) {
+            best = dt;
+        }
+    }
+    fclose(f);
+    if (best == ~0ull) {
+        return;
+    }
+    gNtrFsProbeUs = (u32)(best * 1000 / 268112);
+    if (best > 268112ull * 3) {
+        sPieceSize = 0x4000;
+        sReadPiece = 0x80000;
+        gNtrFsPieceKB = 16;
+        gNtrFsReadKB = 512;
+    }
+}
 #define FS_MAX_FILES 400
 
 typedef struct FsEntry {
@@ -420,6 +463,51 @@ BOOL FS_ConvertPathToFileID(FSFileID *id, const char *path)
     return TRUE;
 }
 
+#include <dirent.h>
+#include <strings.h>
+
+/* The NitroSDK matched file names without regard to case, and the ROM keeps
+ * some in lower case (data/pl_wm.nclr) that the game asks for in upper case
+ * (data/pl_wm.NCLR). The 3DS file system is case sensitive, so the open
+ * failed without a word and the game read an unfilled buffer. This finds the
+ * file's real spelling, one path component at a time. */
+static BOOL ResolvePathCase(const char *path, char *out, size_t outSize)
+{
+    char dir[320];
+    out[0] = '\0';
+    while (*path != '\0') {
+        if (*path == '/') {
+            path++;
+            continue;
+        }
+        const char *end = strchr(path, '/');
+        size_t len = end != NULL ? (size_t)(end - path) : strlen(path);
+        snprintf(dir, sizeof(dir), "%s/%s", sRoot, out);
+        DIR *d = opendir(dir);
+        if (d == NULL) {
+            return FALSE;
+        }
+        char name[128];
+        BOOL found = FALSE;
+        struct dirent *ent;
+        while (!found && (ent = readdir(d)) != NULL) {
+            if (strlen(ent->d_name) == len && len < sizeof(name)
+                && strncasecmp(ent->d_name, path, len) == 0) {
+                snprintf(name, sizeof(name), "%s", ent->d_name);
+                found = TRUE;
+            }
+        }
+        closedir(d);
+        size_t used = strlen(out);
+        if (!found || used + len + 2 > outSize) {
+            return FALSE;
+        }
+        snprintf(out + used, outSize - used, "%s%s", used != 0 ? "/" : "", name);
+        path += len;
+    }
+    return out[0] != '\0';
+}
+
 /* The table entry of a ROM file, made the first time. The game's entries
  * keep the file open (the prefetching thread opens its own). */
 static int OpenEntry(const char *path, BOOL forGame)
@@ -431,13 +519,24 @@ static int OpenEntry(const char *path, BOOL forGame)
     int i;
     for (i = 0; i < sNumFiles && strcmp(sFiles[i].path, path) != 0; i++) {
     }
+    if (i == sNumFiles) { /* the game may spell it with other case than the entry */
+        for (i = 0; i < sNumFiles && strcasecmp(sFiles[i].path, path) != 0; i++) {
+        }
+    }
     if (i < sNumFiles && (sFiles[i].f != NULL || !forGame)) {
         return i;
     }
     char full[512];
-    snprintf(full, sizeof(full), "%s/%s", sRoot, path);
+    char real[sizeof(sFiles[0].path)];
+    const char *name = i < sNumFiles ? sFiles[i].path : path; /* entries keep the real spelling */
+    snprintf(full, sizeof(full), "%s/%s", sRoot, name);
     FILE *f = fopen(full, "rb");
-    if (f == NULL || (i == sNumFiles && sNumFiles == FS_MAX_FILES) || strlen(path) >= sizeof(sFiles[0].path)) {
+    if (f == NULL && ResolvePathCase(name, real, sizeof(real))) {
+        name = real;
+        snprintf(full, sizeof(full), "%s/%s", sRoot, name);
+        f = fopen(full, "rb");
+    }
+    if (f == NULL || (i == sNumFiles && sNumFiles == FS_MAX_FILES) || strlen(name) >= sizeof(sFiles[0].path)) {
         if (forGame) {
             fprintf(stderr, "FS_OpenFile: cannot open %s\n", full);
             NoteTrouble(&gNtrFsTrouble.openFailures, full);
@@ -459,7 +558,7 @@ static int OpenEntry(const char *path, BOOL forGame)
     FsEntry *e = &sFiles[i];
     if (i == sNumFiles) {
         sNumFiles++;
-        snprintf(e->path, sizeof(e->path), "%s", path);
+        snprintf(e->path, sizeof(e->path), "%s", name);
     }
     e->f = f;
     e->size = size;
@@ -571,13 +670,51 @@ static BOOL FillBlock(FsEntry *e, FsBlock *b, u32 from, u32 to)
 
 static s32 ReadFile(FSFile *file, void *dest, s32 size);
 
+/* Lecturas del juego que tardan mas de 20 ms (diagnostico: las vuelca framelog_sd.h en frames.txt). */
+#define FS_SLOW_MAX 24
+#define FS_SLOW_TICKS (268112ull * 20)
+/* Traza (diagnostico): las ultimas 200 lecturas del juego que tocaron la SD. */
+#define FS_TRACE_MAX 200
+char gNtrFsTrPath[FS_TRACE_MAX][32];
+u32 gNtrFsTrVal[FS_TRACE_MAX][4]; /* posicion, pedido, bytes de la SD, microsegundos */
+u32 gNtrFsTrCount;
+char gNtrFsSlowPath[FS_SLOW_MAX][48];
+u32 gNtrFsSlowVal[FS_SLOW_MAX][5]; /* posicion, bytes pedidos, bytes leidos de la SD, espera del candado y lectura (0,1 ms) */
+u32 gNtrFsSlowCount; /* todas desde el ultimo volcado; solo se guardan las FS_SLOW_MAX primeras */
+
 s32 FS_ReadFile(FSFile *file, void *dest, s32 size)
 {
     u64 t0 = NtrHost_Ticks();
     Lock();
+    u64 t1 = NtrHost_Ticks();
+    FsEntry *e = file->handle;
+    u32 pos0 = file->pos, host0 = gNtrFsHostBytes;
     s32 n = ReadFile(file, dest, size);
+    u32 host1 = gNtrFsHostBytes;
+    if (host1 != host0 && e != NULL) {
+        u32 k = gNtrFsTrCount++ % FS_TRACE_MAX;
+        size_t len = strlen(e->path);
+        snprintf(gNtrFsTrPath[k], sizeof(gNtrFsTrPath[k]), "%s", e->path + (len > 31 ? len - 31 : 0));
+        gNtrFsTrVal[k][0] = pos0;
+        gNtrFsTrVal[k][1] = (u32)size;
+        gNtrFsTrVal[k][2] = host1 - host0;
+        gNtrFsTrVal[k][3] = (u32)((NtrHost_Ticks() - t1) / 268);
+    }
     Unlock();
-    gNtrFsTicks += NtrHost_Ticks() - t0;
+    u64 t2 = NtrHost_Ticks();
+    gNtrFsTicks += t2 - t0;
+    if (t2 - t0 > FS_SLOW_TICKS && e != NULL) {
+        u32 k = gNtrFsSlowCount++;
+        if (k < FS_SLOW_MAX) {
+            size_t len = strlen(e->path);
+            snprintf(gNtrFsSlowPath[k], sizeof(gNtrFsSlowPath[k]), "%s", e->path + (len > 47 ? len - 47 : 0));
+            gNtrFsSlowVal[k][0] = pos0;
+            gNtrFsSlowVal[k][1] = (u32)size;
+            gNtrFsSlowVal[k][2] = host1 - host0;
+            gNtrFsSlowVal[k][3] = (u32)((t1 - t0) / 26811);
+            gNtrFsSlowVal[k][4] = (u32)((t2 - t1) / 26811);
+        }
+    }
     return n;
 }
 
@@ -659,14 +796,20 @@ static FsBlock *FreeBlock(int entry, u32 index)
 }
 
 u32 gNtrFsPrefetched; /* bytes the prefetcher read */
+/* Donde paro la precarga (diagnostico): indice en la lista, largo de la lista y por que (0 sigue, 1 llego al
+ * final, 2 se lleno el presupuesto de la cache, 3 no habia bloque libre); y el tamano de la cache. */
+u32 gNtrFsPrefetchStop, gNtrFsPrefetchCount, gNtrFsPrefetchWhy, gNtrFsCacheKB;
 
 void NtrFS_Prefetch(const char *const *paths, int count, u32 budget)
 {
-    static u8 piece[FS_PIECE_SIZE];
+    static u8 piece[0x4000]; /* the biggest FS_PIECE_SIZE */
     Lock();
     InitCache();
+    gNtrFsCacheKB = (u32)sNumBlocks * FS_BLOCK_SIZE / 1024;
+    gNtrFsPrefetchCount = (u32)count;
     Unlock();
     for (int i = 0; i < count; i++) {
+        gNtrFsPrefetchStop = (u32)i;
         Lock();
         int entry = OpenEntry(paths[i], FALSE);
         u32 size = entry >= 0 ? sFiles[entry].size : 0;
@@ -689,6 +832,7 @@ void NtrFS_Prefetch(const char *const *paths, int count, u32 budget)
             BOOL full = b == NULL && (u32)sBlocksUsed * FS_BLOCK_SIZE >= budget;
             Unlock();
             if (full) {
+                gNtrFsPrefetchWhy = 2;
                 fclose(f);
                 return;
             }
@@ -709,6 +853,71 @@ void NtrFS_Prefetch(const char *const *paths, int count, u32 budget)
                 memcpy(b->data + at % FS_BLOCK_SIZE, piece, length);
                 b->pieces |= bit;
                 gNtrFsPrefetched += length;
+            }
+            Unlock();
+            if (b == NULL) {
+                gNtrFsPrefetchWhy = 3;
+                fclose(f);
+                return;
+            }
+        }
+        fclose(f);
+    }
+    gNtrFsPrefetchStop = (u32)count;
+    gNtrFsPrefetchWhy = 1;
+}
+
+/* Reads, after NtrFS_Prefetch, the stretches of files in prefetch_ranges.h into free cache blocks: it never pushes a
+ * block out and leaves some free for the game. */
+u32 gNtrFsRangeBytes;
+
+void NtrFS_PrefetchRanges(const char *const *paths, const u32 *offsets, const u32 *lengths, int count)
+{
+    static u8 piece[0x4000]; /* the biggest FS_PIECE_SIZE */
+    for (int i = 0; i < count; i++) {
+        Lock();
+        int entry = OpenEntry(paths[i], FALSE);
+        u32 size = entry >= 0 ? sFiles[entry].size : 0;
+        Unlock();
+        if (entry < 0) {
+            continue;
+        }
+        char path[512];
+        snprintf(path, sizeof(path), "%s/%s", sRoot, sFiles[entry].path);
+        FILE *f = fopen(path, "rb");
+        if (f == NULL) {
+            continue;
+        }
+        setvbuf(f, NULL, _IONBF, 0);
+        u32 end = offsets[i] + lengths[i] < size ? offsets[i] + lengths[i] : size;
+        for (u32 at = offsets[i] / FS_PIECE_SIZE * FS_PIECE_SIZE; at < end; at += FS_PIECE_SIZE) {
+            u32 index = at / FS_BLOCK_SIZE, bit = 1u << ((at % FS_BLOCK_SIZE) / FS_PIECE_SIZE);
+            Lock();
+            FsBlock *b = FindBlock(entry, index);
+            BOOL have = b != NULL && (b->pieces & bit);
+            BOOL enough = b == NULL && sBlocksUsed >= sNumBlocks - 48;
+            Unlock();
+            if (enough) {
+                fclose(f);
+                return;
+            }
+            if (have) {
+                continue;
+            }
+            u32 length = size - at < FS_PIECE_SIZE ? size - at : FS_PIECE_SIZE;
+            fseek(f, (long)at, SEEK_SET);
+            if (fread(piece, 1, length, f) != length) {
+                break;
+            }
+            Lock();
+            b = FindBlock(entry, index);
+            if (b == NULL) {
+                b = FreeBlock(entry, index);
+            }
+            if (b != NULL && !(b->pieces & bit)) {
+                memcpy(b->data + at % FS_BLOCK_SIZE, piece, length);
+                b->pieces |= bit;
+                gNtrFsRangeBytes += length;
             }
             Unlock();
             if (b == NULL) {
