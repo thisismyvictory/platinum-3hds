@@ -905,14 +905,24 @@ static void FsUnlock(void)
     LightLock_Unlock(&sFsLock);
 }
 
+#include "prefetch_ranges.h"
+extern void NtrFS_PrefetchRanges(const char *const *paths, const u32 *offsets, const u32 *lengths, int count);
+
 static void PrefetchMain(void *arg)
 {
     (void)arg;
     NtrFS_Prefetch(sPrefetchList, (int)(sizeof(sPrefetchList) / sizeof(sPrefetchList[0])), sCacheBytes - (4u << 20));
+    NtrFS_PrefetchRanges(sRangePaths, sRangeOffsets, sRangeLengths, (int)(sizeof(sRangePaths) / sizeof(sRangePaths[0])));
 }
+
+static void FsBenchIfFlag(void);
+
+extern void NtrFS_Probe(void);
 
 static void StartFiles(bool isNew3DS)
 {
+    FsBenchIfFlag();
+    NtrFS_Probe();
     extern u32 __ctru_heap_size;
     struct mallinfo mi = mallinfo();
     s64 spare = (s64)__ctru_heap_size - (s64)mi.uordblks - (24 << 20); /* the game's allocations and ours */
@@ -980,7 +990,7 @@ static void RunFsBench(void)
     {
         u8 *big = malloc(512 * 1024), *small = malloc(512 * 1024);
         u32 mismatches = 0, mismatchBytes = 0;
-        for (int round = 0; big != NULL && small != NULL && round < 100; round++) {
+        for (int round = 0; big != NULL && small != NULL && round < 10; round++) {
             long at = (long)(round * 1000003L) % (15L << 20);
             fseek(f, at, SEEK_SET);
             fread(big, 1, 512 * 1024, f);
@@ -1001,8 +1011,33 @@ static void RunFsBench(void)
         free(small);
     }
     gPortFsBench[63] = 0x48434e42; /* done */
+    {
+        FILE *o = fopen("sdmc:/3ds/pokeplat/fsbench.txt", "w");
+        if (o != NULL) {
+            for (u32 i = 0; i < numReads; i++) {
+                fprintf(o, "read size=%lu offset=%lu us=%lu\n", (unsigned long)reads[i].size, (unsigned long)reads[i].offset,
+                    (unsigned long)gPortFsBench[i]);
+            }
+            fprintf(o, "open_nuevo_us=%lu lectura_19676_us=%lu\n", (unsigned long)gPortFsBench[60], (unsigned long)gPortFsBench[61]);
+            fprintf(o, "desajustes_lectura_grande=%lu bytes_distintos=%lu rondas=10\n", (unsigned long)gPortFsBench[54], (unsigned long)gPortFsBench[55]);
+            fclose(o);
+        }
+    }
     free(buf);
     fclose(f);
+}
+
+/* If sdmc:/3ds/pokeplat/fsbench.flag exists: runs the read benchmark once, before the prefetch starts, and writes
+ * sdmc:/3ds/pokeplat/fsbench.txt (microseconds per read). */
+static void FsBenchIfFlag(void)
+{
+    FILE *flag = fopen("sdmc:/3ds/pokeplat/fsbench.flag", "rb");
+    if (flag == NULL) {
+        return;
+    }
+    fclose(flag);
+    remove("sdmc:/3ds/pokeplat/fsbench.flag");
+    RunFsBench();
 }
 
 /* Every file of the extracted ROM and its size (tools/gen_romfs_list.py). */

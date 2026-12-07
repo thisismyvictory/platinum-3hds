@@ -36,6 +36,16 @@ extern u64 gPortComposeEndTk[2];
 extern u32 gPortChangedAny[2], gPortChangedBg[2][4];
 extern u32 gPortObjFrames[2], gPortObjSameOam[2], gPortObjSameAll[2];
 static u32 sLastObj[2][3];
+extern u32 gPortExtKey[24], gPortExtCnt[24];
+extern u32 gPortEdgeKey[48], gPortEdgeCnt[48];
+extern u32 gNtrFsPieceKB, gNtrFsReadKB, gNtrFsProbeUs;
+extern u32 gNtrFsHostReads, gNtrFsHostBytes;
+static u32 sLastHR, sLastHB, sLastTr;
+extern char gNtrFsTrPath[200][32];
+extern u32 gNtrFsTrVal[200][4], gNtrFsTrCount;
+extern u32 gNtrFsRangeBytes;
+extern u16 gPortWinRow[2][32];
+extern u32 gPortWinRowN;
 extern u64 gNtrExtTicks[4];
 static u64 sLastExt[4];
 static u32 sCrossN[4], sCrossHeavy[4];
@@ -260,6 +270,58 @@ static void SdLogFlush(int summary)
                 m[0], m[1], m[2], m[3]);
             fwrite(line, 1, (size_t)l, f);
         }
+        for (int k = 0; k < 24; k++) {
+            if (gPortExtCnt[k] == 0) {
+                continue;
+            }
+            u32 q = gPortExtKey[k];
+            l = snprintf(line, sizeof(line),
+                "# ext_modos: motor%u bg%u scrollX=%u scrollY=%u izq=%u der=%u dec=%u%u cache=%u hofs!=0:%u s1=%u frames=%lu (modo 0=estirar 1=continuar mapa 2=nada)\n",
+                q & 1, (q >> 1) & 3, (q >> 3) & 1, (q >> 4) & 1, (q >> 5) & 3, (q >> 7) & 3, (q >> 9) & 1, (q >> 10) & 1, (q >> 11) & 1,
+                (q >> 12) & 1, q >> 16, (unsigned long)gPortExtCnt[k]);
+            fwrite(line, 1, (size_t)l, f);
+        }
+        for (int k = 0; k < 48; k++) {
+            if (gPortEdgeCnt[k] == 0) {
+                continue;
+            }
+            u32 q = gPortEdgeKey[k];
+            l = snprintf(line, sizeof(line),
+                "# borde: motor%u bg%u lado%u fondo=%u scrollX=%u opaco=%u ambos=%u filas=%u-%u frames=%lu (cubos de 8 filas; 31=vacio)\n",
+                q & 1, (q >> 1) & 3, (q >> 3) & 1, (q >> 4) & 1, (q >> 5) & 1, (q >> 6) & 31, (q >> 11) & 31, (q >> 16) & 31, (q >> 21) & 31,
+                (unsigned long)gPortEdgeCnt[k]);
+            fwrite(line, 1, (size_t)l, f);
+        }
+        if (gPortWinRowN != 0) {
+            for (int ri = 0; ri < 2; ri++) {
+                int n = snprintf(line, sizeof(line), "# ventana_fila%d (motor0 bg1, 5551; 24 izq | 8 der):", ri == 0 ? 150 : 170);
+                for (int i = 0; i < 32; i++) {
+                    n += snprintf(line + n, sizeof(line) - (size_t)n, "%s%04x", i == 24 ? " |" : " ", gPortWinRow[ri][i]);
+                }
+                line[n++] = '\n';
+                fwrite(line, 1, (size_t)n, f);
+            }
+            gPortWinRowN = 0;
+        }
+        l = snprintf(line, sizeof(line), "# fs_lecturas: peticiones_a_la_SD=%lu KB=%lu (tramo)\n", (unsigned long)(gNtrFsHostReads - sLastHR),
+            (unsigned long)((gNtrFsHostBytes - sLastHB) / 1024));
+        fwrite(line, 1, (size_t)l, f);
+        {
+            u32 nt = gNtrFsTrCount - sLastTr;
+            nt = nt > 200 ? 200 : nt;
+            for (u32 j = 0; j < nt; j++) {
+                u32 k = (gNtrFsTrCount - nt + j) % 200;
+                l = snprintf(line, sizeof(line), "fs_traza %s pos=%lu pedido=%lu SD=%lu us=%lu\n", gNtrFsTrPath[k],
+                    (unsigned long)gNtrFsTrVal[k][0], (unsigned long)gNtrFsTrVal[k][1], (unsigned long)gNtrFsTrVal[k][2],
+                    (unsigned long)gNtrFsTrVal[k][3]);
+                fwrite(line, 1, (size_t)l, f);
+            }
+        }
+        l = snprintf(line, sizeof(line), "# fs_rangos: precargados=%luKB (acumulado)\n", (unsigned long)(gNtrFsRangeBytes / 1024));
+        fwrite(line, 1, (size_t)l, f);
+        l = snprintf(line, sizeof(line), "# fs_modo: trozo_cache=%luKB lectura_directa=%luKB sonda_4KB=%luus\n", (unsigned long)gNtrFsPieceKB,
+            (unsigned long)gNtrFsReadKB, (unsigned long)gNtrFsProbeUs);
+        fwrite(line, 1, (size_t)l, f);
         l = snprintf(line, sizeof(line), "# hilo_2d: activo=%d (1 = hilo auxiliar de composicion en marcha)\n", gPortWorkerOn);
         fwrite(line, 1, (size_t)l, f);
         l = snprintf(line, sizeof(line), "# picos(busy>50ms): n=%lu (filas: frame_no frame busy game geo raster fs compose draw2d tex_decodes ktexels)\n", (unsigned long)sSpikeCount);
@@ -305,6 +367,13 @@ static void SdLogFlush(int summary)
         sLastObj[e][0] = gPortObjFrames[e];
         sLastObj[e][1] = gPortObjSameOam[e];
         sLastObj[e][2] = gPortObjSameAll[e];
+        sLastHR = gNtrFsHostReads;
+        sLastHB = gNtrFsHostBytes;
+        sLastTr = gNtrFsTrCount;
+        memset(gPortExtKey, 0, sizeof(gPortExtKey));
+        memset(gPortEdgeKey, 0, sizeof(gPortEdgeKey));
+        memset(gPortEdgeCnt, 0, sizeof(gPortEdgeCnt));
+        memset(gPortExtCnt, 0, sizeof(gPortExtCnt));
         for (int k = 0; k < 4; k++) {
             sLastExt[k] = gNtrExtTicks[k];
         }
